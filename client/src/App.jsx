@@ -19,6 +19,7 @@ const formVacio = {
   mascotaId: "",
   mascota: { nombre: "", especie: "Perro", raza: "", fecha_nacimiento: "" },
   veterinario_id: "",
+  veterinario: { nombre: "", especialidad: "" },
   fecha_hora: "",
   duracion_minutos: 30,
   motivo: "",
@@ -27,17 +28,10 @@ const formVacio = {
 // ---------------------------------------------------------------------
 // Validación
 // ---------------------------------------------------------------------
-// Acepta "+" seguido de 11 dígitos (p. ej. +56912345678) o 9 dígitos
-// (p. ej. 912345678). Antes de validar se quitan espacios, guiones y
-// paréntesis, así que "+56 9 1234 5678" también es válido.
 const limpiarTelefono = (t) => t.replace(/[\s()-]/g, "");
 const telefonoValido = (t) => /^\+\d{11}$|^\d{9}$/.test(limpiarTelefono(t));
-
-// Exige algo@algo.algo, sin espacios. Coincide con la restricción de PostgreSQL.
 const correoValido = (c) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(c.trim());
 
-// Devuelve un objeto con el error de cada campo. Está vacío si todo es válido.
-// Teléfono y correo son opcionales: solo se validan si el usuario los escribe.
 function validarDueno({ telefono, correo }) {
   const errores = {};
   if (telefono.trim() && !telefonoValido(telefono)) {
@@ -46,6 +40,17 @@ function validarDueno({ telefono, correo }) {
   }
   if (correo.trim() && !correoValido(correo)) {
     errores.correo = "Escribe un correo válido, por ejemplo nombre@dominio.cl.";
+  }
+  return errores;
+}
+
+function validarVeterinario({ nombre, especialidad }) {
+  const errores = {};
+  if (!nombre.trim()) {
+    errores.nombre = "Escribe el nombre del veterinario.";
+  }
+  if (!especialidad.trim()) {
+    errores.especialidad = "Escribe la especialidad del veterinario.";
   }
   return errores;
 }
@@ -72,15 +77,12 @@ const rangoHoras = (c) => {
   return `${hora(inicio)} – ${hora(fin)}`;
 };
 
-// Inicio del día de hoy en hora local, expresado en ISO (UTC).
-// Así la agenda incluye las citas de hoy que ya empezaron y se pueden marcar.
 const inicioDeHoy = () => {
   const d = new Date();
   d.setHours(0, 0, 0, 0);
   return d.toISOString();
 };
 
-// Valor mínimo para <input type="datetime-local"> en la hora local del navegador.
 function minLocal() {
   const d = new Date();
   d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
@@ -107,7 +109,146 @@ async function api(url, options = {}) {
   return data;
 }
 
-export default function App() {
+// ---------------------------------------------------------------------
+// Login
+// ---------------------------------------------------------------------
+function Login({ onLogin }) {
+  const [rut, setRut] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [enviando, setEnviando] = useState(false);
+
+  const entrar = async (e) => {
+    e.preventDefault();
+    setError("");
+    setEnviando(true);
+    try {
+      const usuario = await api("/api/login", {
+        method: "POST",
+        body: { rut, password },
+      });
+      onLogin(usuario);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setEnviando(false);
+    }
+  };
+
+  return (
+    <div className="page">
+      <header>
+        <h1>Clínica veterinaria</h1>
+        <p>Inicia sesión para continuar</p>
+      </header>
+      <main>
+        <form onSubmit={entrar} className="login">
+          <h2>Iniciar sesión</h2>
+          <label>
+            RUT
+            <input
+              required
+              placeholder="12345678-9"
+              value={rut}
+              onChange={(e) => setRut(e.target.value)}
+              autoComplete="username"
+            />
+          </label>
+          <label>
+            Contraseña
+            <input
+              type="password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="current-password"
+            />
+          </label>
+          {error && (
+            <p className="msg error" role="alert">
+              {error}
+            </p>
+          )}
+          <button className="primario" type="submit" disabled={enviando}>
+            {enviando ? "Entrando…" : "Entrar"}
+          </button>
+        </form>
+      </main>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------
+// Vista del cliente: solo lectura de las citas
+// ---------------------------------------------------------------------
+function PanelCliente({ onSalir }) {
+  const [citas, setCitas] = useState([]);
+  const [cargando, setCargando] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api(`/api/citas?desde=${encodeURIComponent(inicioDeHoy())}`)
+      .then((c) => setCitas(c))
+      .catch(() => setError("No se pudieron cargar tus citas."))
+      .finally(() => setCargando(false));
+  }, []);
+
+  const porDia = citas.reduce((acc, c) => {
+    (acc[dia(c.fecha_hora)] ||= []).push(c);
+    return acc;
+  }, {});
+
+  return (
+    <div className="page">
+      <header>
+        <h1>Citas agendadas</h1>
+        <p>
+          <button className="link" onClick={onSalir}>
+            Cerrar sesión
+          </button>
+        </p>
+      </header>
+
+      <main>
+        <section aria-label="Citas" style={{ gridColumn: "1 / -1" }}>
+          {cargando && <p className="vacio">Cargando citas…</p>}
+          {error && (
+            <p className="msg error" role="alert">
+              {error}
+            </p>
+          )}
+          {!cargando && !error && citas.length === 0 && (
+            <p className="vacio">No hay citas agendadas.</p>
+          )}
+          {Object.entries(porDia).map(([d, lista]) => (
+            <div className="dia" key={d}>
+              <h2>{d}</h2>
+              {lista.map((c) => (
+                <article className="cita" key={c.id}>
+                  <time>{rangoHoras(c)}</time>
+                  <div className="info">
+                    <strong>
+                      {c.mascota} <span className="especie">{c.especie}</span>
+                    </strong>
+                    <span>{c.motivo}</span>
+                    <span className="meta">
+                      {c.veterinario} · {etiquetaEstado[c.estado] ?? c.estado}
+                    </span>
+                  </div>
+                </article>
+              ))}
+            </div>
+          ))}
+        </section>
+      </main>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------
+// Vista del admin: agenda completa
+// ---------------------------------------------------------------------
+function PanelAdmin({ onSalir }) {
   const [citas, setCitas] = useState([]);
   const [vets, setVets] = useState([]);
   const [duenos, setDuenos] = useState([]);
@@ -152,7 +293,6 @@ export default function App() {
 
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
-  // Al editar un campo del dueño, se limpia su error para no mostrar datos viejos.
   const setDueno = (k) => (e) => {
     const valor = e.target.value;
     setForm((f) => ({ ...f, dueno: { ...f.dueno, [k]: valor } }));
@@ -162,7 +302,15 @@ export default function App() {
   const setMascota = (k) => (e) =>
     setForm((f) => ({ ...f, mascota: { ...f.mascota, [k]: e.target.value } }));
 
-  // Al cambiar de dueño, la mascota seleccionada deja de ser válida.
+  const setVeterinario = (k) => (e) => {
+    const valor = e.target.value;
+    setForm((f) => ({
+      ...f,
+      veterinario: { ...f.veterinario, [k]: valor },
+    }));
+    setErrores((er) => ({ ...er, [k]: undefined }));
+  };
+
   const cambiarDueno = (e) =>
     setForm((f) => ({ ...f, duenoId: e.target.value, mascotaId: "" }));
 
@@ -171,20 +319,22 @@ export default function App() {
     setError("");
     setOk("");
 
-    // Validar el dueño nuevo antes de enviar nada al servidor.
-    if (form.duenoId === NUEVO) {
-      const erroresDueno = validarDueno(form.dueno);
-      if (Object.keys(erroresDueno).length > 0) {
-        setErrores(erroresDueno);
-        return;
-      }
+    const erroresNuevos = {
+      ...(form.duenoId === NUEVO ? validarDueno(form.dueno) : {}),
+      ...(form.veterinario_id === NUEVO
+        ? validarVeterinario(form.veterinario)
+        : {}),
+    };
+    if (Object.keys(erroresNuevos).length > 0) {
+      setErrores(erroresNuevos);
+      return;
     }
     setErrores({});
     setEnviando(true);
 
-    // Se usan variables locales para los ids reales. No se muta el estado.
     let duenoId = form.duenoId;
     let mascotaId = form.mascotaId;
+    let vetId = form.veterinario_id;
 
     try {
       // 1. Dueño nuevo.
@@ -202,7 +352,7 @@ export default function App() {
         setForm((f) => ({ ...f, duenoId }));
       }
 
-      // 2. Mascota nueva, asociada al dueño.
+      // 2. Mascota nueva.
       let nombreMascota = "";
       if (mascotaId === NUEVO) {
         const m = form.mascota;
@@ -225,12 +375,26 @@ export default function App() {
           "";
       }
 
-      // 3. La cita. PostgreSQL rechaza solapamientos y el servidor responde 409.
+      // 3. Veterinario nuevo.
+      if (vetId === NUEVO) {
+        const v = form.veterinario;
+        const creado = await api("/api/veterinarios", {
+          method: "POST",
+          body: {
+            nombre: v.nombre.trim(),
+            especialidad: v.especialidad.trim(),
+          },
+        });
+        vetId = String(creado.id);
+        setForm((f) => ({ ...f, veterinario_id: vetId }));
+      }
+
+      // 4. La cita.
       await api("/api/citas", {
         method: "POST",
         body: {
           mascota_id: Number(mascotaId),
-          veterinario_id: Number(form.veterinario_id),
+          veterinario_id: Number(vetId),
           fecha_hora: new Date(form.fecha_hora).toISOString(),
           duracion_minutos: Number(form.duracion_minutos),
           motivo: form.motivo.trim(),
@@ -246,7 +410,6 @@ export default function App() {
           ? "Ese veterinario ya tiene una cita que se cruza con ese horario. Elige otra hora."
           : err.message,
       );
-      // Si ya se creó un dueño o una mascota, recarga las listas.
       await cargar();
     } finally {
       setEnviando(false);
@@ -263,7 +426,6 @@ export default function App() {
     }
   };
 
-  // Marcada = completada (asistió). Desmarcada = no_asistio.
   const marcarAsistencia = async (c, asistio) => {
     try {
       await api(`/api/citas/${c.id}/estado`, {
@@ -283,6 +445,7 @@ export default function App() {
 
   const nuevoDueno = form.duenoId === NUEVO;
   const nuevaMascota = form.mascotaId === NUEVO;
+  const nuevoVeterinario = form.veterinario_id === NUEVO;
 
   return (
     <div className="page">
@@ -292,7 +455,11 @@ export default function App() {
           {citas.length}{" "}
           {citas.length === 1
             ? "cita de hoy en adelante"
-            : "citas de hoy en adelante"}
+            : "citas de hoy en adelante"}{" "}
+          ·{" "}
+          <button className="link" onClick={onSalir}>
+            Cerrar sesión
+          </button>
         </p>
       </header>
 
@@ -496,8 +663,50 @@ export default function App() {
                     {v.nombre} · {v.especialidad}
                   </option>
                 ))}
+                <option value={NUEVO}>+ Nuevo veterinario</option>
               </select>
             </label>
+
+            {nuevoVeterinario && (
+              <fieldset>
+                <legend>Datos del nuevo veterinario</legend>
+                <label>
+                  Nombre
+                  <input
+                    required
+                    value={form.veterinario.nombre}
+                    onChange={setVeterinario("nombre")}
+                    aria-invalid={Boolean(errores.nombre)}
+                    aria-describedby={
+                      errores.nombre ? "err-vet-nombre" : undefined
+                    }
+                  />
+                  {errores.nombre && (
+                    <span id="err-vet-nombre" className="campo-error">
+                      {errores.nombre}
+                    </span>
+                  )}
+                </label>
+                <label>
+                  Especialidad
+                  <input
+                    required
+                    placeholder="Medicina general, cirugía, exóticos…"
+                    value={form.veterinario.especialidad}
+                    onChange={setVeterinario("especialidad")}
+                    aria-invalid={Boolean(errores.especialidad)}
+                    aria-describedby={
+                      errores.especialidad ? "err-vet-especialidad" : undefined
+                    }
+                  />
+                  {errores.especialidad && (
+                    <span id="err-vet-especialidad" className="campo-error">
+                      {errores.especialidad}
+                    </span>
+                  )}
+                </label>
+              </fieldset>
+            )}
 
             <label>
               Fecha y hora
@@ -543,4 +752,31 @@ export default function App() {
       </main>
     </div>
   );
+}
+
+// ---------------------------------------------------------------------
+// Raíz: decide qué mostrar según la sesión
+// ---------------------------------------------------------------------
+export default function App() {
+  const [usuario, setUsuario] = useState(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem("usuario"));
+    } catch {
+      return null;
+    }
+  });
+
+  const entrar = (u) => {
+    sessionStorage.setItem("usuario", JSON.stringify(u));
+    setUsuario(u);
+  };
+
+  const salir = () => {
+    sessionStorage.removeItem("usuario");
+    setUsuario(null);
+  };
+
+  if (!usuario) return <Login onLogin={entrar} />;
+  if (usuario.tipo === "admin") return <PanelAdmin onSalir={salir} />;
+  return <PanelCliente onSalir={salir} />;
 }
