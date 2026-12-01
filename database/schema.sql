@@ -789,16 +789,19 @@ $$;
 -- ANTECEDENTES (historial clínico de la mascota)
 -- =========================================================
 -- Solo el veterinario agrega notas. No se editan ni se borran: el
--- historial se conserva completo, con autor y fecha.
+-- historial se conserva completo, con autor y fecha. Si se elimina la
+-- cuenta del autor, la nota se conserva con autor_id NULL ("autor
+-- eliminado").
 CREATE TABLE antecedentes (
     id          INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     mascota_id  INTEGER     NOT NULL
                             REFERENCES mascotas (id)
                             ON DELETE RESTRICT
                             ON UPDATE CASCADE,
-    autor_id    INTEGER     NOT NULL
+    autor_id    INTEGER
+                            CONSTRAINT antecedentes_autor_id_fkey
                             REFERENCES usuarios (id)
-                            ON DELETE RESTRICT,
+                            ON DELETE SET NULL,
     nota        TEXT        NOT NULL
                             CHECK (char_length(btrim(nota)) > 0),
     creado_en   TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -818,7 +821,7 @@ CREATE INDEX antecedentes_autor_idx
 -- Operaciones:
 --   C  agregar una nota
 --   R  listar (por mascota y/o id), más reciente primero, con el RUT
---      del autor
+--      del autor (NULL si su cuenta fue eliminada)
 -- No hay U ni D a propósito.
 
 CREATE PROCEDURE sp_crud_antecedentes(
@@ -848,7 +851,7 @@ BEGIN
                        a.autor_id,
                        u.rut AS autor_rut
                 FROM antecedentes a
-                JOIN usuarios u
+                LEFT JOIN usuarios u
                     ON u.id = a.autor_id
                 WHERE (p_id IS NULL OR a.id = p_id)
                   AND (p_mascota_id IS NULL OR a.mascota_id = p_mascota_id)
@@ -874,9 +877,12 @@ CREATE TABLE registros_preventivos (
                                 CHECK (tipo IN ('vacuna', 'desparasitacion')),
     -- Fecha en que se aplicó. No puede ser futura (ver trigger).
     fecha           DATE        NOT NULL,
-    profesional_id  INTEGER     NOT NULL
+    -- NULL si se eliminó la cuenta del profesional (el registro se
+    -- conserva).
+    profesional_id  INTEGER
+                                CONSTRAINT registros_preventivos_profesional_id_fkey
                                 REFERENCES usuarios (id)
-                                ON DELETE RESTRICT,
+                                ON DELETE SET NULL,
     -- Fecha de la próxima dosis: origina los avisos de vencimiento.
     proxima_fecha   DATE        NOT NULL,
     creado_en       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -926,7 +932,7 @@ CREATE TRIGGER registros_preventivos_validar_fecha_trg
 -- Operaciones:
 --   C  agregar un registro
 --   R  listar (por mascota y/o id), más reciente primero, con el RUT
---      del profesional
+--      del profesional (NULL si su cuenta fue eliminada)
 
 CREATE PROCEDURE sp_crud_registros_preventivos(
     IN p_operacion CHAR(1),
@@ -971,7 +977,7 @@ BEGIN
                        u.rut AS profesional_rut,
                        r.creado_en
                 FROM registros_preventivos r
-                JOIN usuarios u
+                LEFT JOIN usuarios u
                     ON u.id = r.profesional_id
                 WHERE (p_id IS NULL OR r.id = p_id)
                   AND (p_mascota_id IS NULL OR r.mascota_id = p_mascota_id)
@@ -1006,17 +1012,21 @@ CREATE TABLE avisos (
                                 CHECK (resultado IN ('confirmado',
                                                      'sin_respuesta',
                                                      'rechazado')),
+    -- NULL si aún no se gestiona o si se eliminó la cuenta del
+    -- responsable (la gestión se conserva).
     responsable_id  INTEGER
+                                CONSTRAINT avisos_responsable_id_fkey
                                 REFERENCES usuarios (id)
-                                ON DELETE RESTRICT,
+                                ON DELETE SET NULL,
     gestionado_en   TIMESTAMPTZ,
     fecha_revision  DATE,
     creado_en       TIMESTAMPTZ NOT NULL DEFAULT now(),
 
-    -- Toda gestión registra responsable y fecha.
+    -- Toda gestión registra la fecha. El responsable lo pone siempre
+    -- sp_crud_avisos (U), pero puede quedar NULL si después se elimina
+    -- su cuenta.
     CONSTRAINT avisos_gestion_con_responsable
-        CHECK (resultado IS NULL
-               OR (responsable_id IS NOT NULL AND gestionado_en IS NOT NULL)),
+        CHECK (resultado IS NULL OR gestionado_en IS NOT NULL),
     -- "sin_respuesta" exige una fecha de revisión.
     CONSTRAINT avisos_sin_respuesta_con_revision
         CHECK (resultado IS DISTINCT FROM 'sin_respuesta'
@@ -1176,6 +1186,252 @@ BEGIN
             RAISE EXCEPTION 'Operación no válida: %', p_operacion;
 
     END CASE;
+END;
+$$;
+
+-- =========================================================
+-- ELIMINACIÓN DE DUEÑOS, VETERINARIOS Y ADMINISTRADORES
+-- =========================================================
+-- Borrado en cascada e IRREVERSIBLE (solo admin; la API pide además la
+-- contraseña del admin). Cada procedimiento corre en la transacción de
+-- quien lo llama: si algo falla no se borra nada. Si el id no existe
+-- lanzan no_data_found (P0002). p_resumen devuelve cuántas filas se
+-- eliminaron. Al borrar una cuenta se borran sus sesiones (ON DELETE
+-- CASCADE en sesiones.usuario_id).
+-- Los antecedentes, registros preventivos y avisos que el usuario
+-- escribió o gestionó para OTRAS mascotas se conservan: autor_id,
+-- profesional_id y responsable_id quedan en NULL (ON DELETE SET NULL).
+
+-- Conteos para la confirmación, sin borrar nada.
+--   p_tipo 'dueno'        nombre, rut, mascotas, citas, antecedentes,
+--                         registros_preventivos y avisos que se borrarían
+--   p_tipo 'veterinario'  nombre, rut, citas que se borrarían y
+--                         antecedentes / registros que se conservarían
+CREATE PROCEDURE sp_resumen_eliminacion(
+    IN p_tipo TEXT,
+    IN p_id INTEGER,
+    INOUT p_resumen JSONB
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    p_resumen := NULL;
+
+    IF p_tipo = 'dueno' THEN
+        SELECT jsonb_build_object(
+                   'nombre', d.nombre,
+                   'rut', u.rut,
+                   'mascotas', (SELECT count(*) FROM mascotas m
+                                WHERE m.dueno_id = d.id),
+                   'citas', (SELECT count(*) FROM citas c
+                             JOIN mascotas m ON m.id = c.mascota_id
+                             WHERE m.dueno_id = d.id),
+                   'antecedentes', (SELECT count(*) FROM antecedentes a
+                                    JOIN mascotas m ON m.id = a.mascota_id
+                                    WHERE m.dueno_id = d.id),
+                   'registros_preventivos',
+                       (SELECT count(*) FROM registros_preventivos r
+                        JOIN mascotas m ON m.id = r.mascota_id
+                        WHERE m.dueno_id = d.id),
+                   'avisos', (SELECT count(*) FROM avisos av
+                              JOIN registros_preventivos r
+                                  ON r.id = av.registro_id
+                              JOIN mascotas m ON m.id = r.mascota_id
+                              WHERE m.dueno_id = d.id)
+               )
+        INTO p_resumen
+        FROM duenos d
+        LEFT JOIN usuarios u
+            ON u.dueno_id = d.id
+        WHERE d.id = p_id;
+
+    ELSIF p_tipo = 'veterinario' THEN
+        SELECT jsonb_build_object(
+                   'nombre', v.nombre,
+                   'rut', u.rut,
+                   'citas', (SELECT count(*) FROM citas c
+                             WHERE c.veterinario_id = v.id),
+                   'antecedentes_conservados',
+                       (SELECT count(*) FROM antecedentes a
+                        WHERE a.autor_id = u.id),
+                   'registros_conservados',
+                       (SELECT count(*) FROM registros_preventivos r
+                        WHERE r.profesional_id = u.id)
+               )
+        INTO p_resumen
+        FROM veterinarios v
+        LEFT JOIN usuarios u
+            ON u.veterinario_id = v.id
+        WHERE v.id = p_id;
+
+    ELSE
+        RAISE EXCEPTION 'Tipo de eliminación no válido.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    IF p_resumen IS NULL THEN
+        RAISE EXCEPTION 'Registro no encontrado.'
+            USING ERRCODE = 'no_data_found';
+    END IF;
+END;
+$$;
+
+-- Dueño: su cuenta, sus mascotas y, de cada mascota, sus citas,
+-- antecedentes, registros preventivos y avisos.
+CREATE PROCEDURE sp_eliminar_dueno(
+    IN p_id INTEGER,
+    INOUT p_resumen JSONB
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_avisos        INTEGER;
+    v_registros     INTEGER;
+    v_antecedentes  INTEGER;
+    v_citas         INTEGER;
+    v_mascotas      INTEGER;
+    v_cuentas       INTEGER;
+BEGIN
+    -- Bloquea al dueño: nadie le agrega mascotas mientras se borra.
+    PERFORM 1 FROM duenos WHERE id = p_id FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Dueño no encontrado.'
+            USING ERRCODE = 'no_data_found';
+    END IF;
+
+    DELETE FROM avisos a
+    USING registros_preventivos r, mascotas m
+    WHERE a.registro_id = r.id
+      AND r.mascota_id = m.id
+      AND m.dueno_id = p_id;
+    GET DIAGNOSTICS v_avisos = ROW_COUNT;
+
+    DELETE FROM registros_preventivos r
+    USING mascotas m
+    WHERE r.mascota_id = m.id
+      AND m.dueno_id = p_id;
+    GET DIAGNOSTICS v_registros = ROW_COUNT;
+
+    DELETE FROM antecedentes a
+    USING mascotas m
+    WHERE a.mascota_id = m.id
+      AND m.dueno_id = p_id;
+    GET DIAGNOSTICS v_antecedentes = ROW_COUNT;
+
+    DELETE FROM citas c
+    USING mascotas m
+    WHERE c.mascota_id = m.id
+      AND m.dueno_id = p_id;
+    GET DIAGNOSTICS v_citas = ROW_COUNT;
+
+    DELETE FROM mascotas
+    WHERE dueno_id = p_id;
+    GET DIAGNOSTICS v_mascotas = ROW_COUNT;
+
+    -- Sus sesiones se borran en cascada.
+    DELETE FROM usuarios
+    WHERE dueno_id = p_id;
+    GET DIAGNOSTICS v_cuentas = ROW_COUNT;
+
+    DELETE FROM duenos
+    WHERE id = p_id;
+
+    p_resumen := jsonb_build_object(
+        'mascotas', v_mascotas,
+        'citas', v_citas,
+        'antecedentes', v_antecedentes,
+        'registros_preventivos', v_registros,
+        'avisos', v_avisos,
+        'cuentas', v_cuentas
+    );
+END;
+$$;
+
+-- Veterinario: su cuenta y todas sus citas. Los antecedentes y
+-- registros que escribió se conservan con autor NULL.
+CREATE PROCEDURE sp_eliminar_veterinario(
+    IN p_id INTEGER,
+    INOUT p_resumen JSONB
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_antecedentes  INTEGER;
+    v_registros     INTEGER;
+    v_citas         INTEGER;
+    v_cuentas       INTEGER;
+BEGIN
+    -- Bloquea al veterinario: nadie le agenda citas mientras se borra.
+    PERFORM 1 FROM veterinarios WHERE id = p_id FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Veterinario no encontrado.'
+            USING ERRCODE = 'no_data_found';
+    END IF;
+
+    SELECT count(*) INTO v_antecedentes
+    FROM antecedentes a
+    JOIN usuarios u ON u.id = a.autor_id
+    WHERE u.veterinario_id = p_id;
+
+    SELECT count(*) INTO v_registros
+    FROM registros_preventivos r
+    JOIN usuarios u ON u.id = r.profesional_id
+    WHERE u.veterinario_id = p_id;
+
+    -- Sus sesiones se borran en cascada; su autoría queda en NULL.
+    DELETE FROM usuarios
+    WHERE veterinario_id = p_id;
+    GET DIAGNOSTICS v_cuentas = ROW_COUNT;
+
+    DELETE FROM citas
+    WHERE veterinario_id = p_id;
+    GET DIAGNOSTICS v_citas = ROW_COUNT;
+
+    DELETE FROM veterinarios
+    WHERE id = p_id;
+
+    p_resumen := jsonb_build_object(
+        'citas', v_citas,
+        'cuentas', v_cuentas,
+        'antecedentes_conservados', v_antecedentes,
+        'registros_conservados', v_registros
+    );
+END;
+$$;
+
+-- Administrador: solo su cuenta. Nunca el último administrador (nadie
+-- podría volver a entrar). p_id es el id de usuarios y debe ser de
+-- tipo admin.
+CREATE PROCEDURE sp_eliminar_usuario_admin(
+    IN p_id INTEGER,
+    INOUT p_resumen JSONB
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    -- Bloquea a todos los admin: dos borrados simultáneos no pueden
+    -- dejar la base sin administradores.
+    PERFORM 1 FROM usuarios WHERE tipo = 'admin' FOR UPDATE;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM usuarios WHERE id = p_id AND tipo = 'admin'
+    ) THEN
+        RAISE EXCEPTION 'Administrador no encontrado.'
+            USING ERRCODE = 'no_data_found';
+    END IF;
+
+    IF (SELECT count(*) FROM usuarios WHERE tipo = 'admin') <= 1 THEN
+        RAISE EXCEPTION 'No se puede eliminar al último administrador.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    -- Sus sesiones se borran en cascada; su autoría queda en NULL.
+    DELETE FROM usuarios
+    WHERE id = p_id;
+
+    p_resumen := jsonb_build_object('cuentas', 1);
 END;
 $$;
 
