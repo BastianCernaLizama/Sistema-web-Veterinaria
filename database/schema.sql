@@ -439,28 +439,85 @@ $$;
 
 
 -- =========================================================
--- USUARIOS Y ROLES
+-- RUT: DÍGITO VERIFICADOR
 -- =========================================================
--- Roles:
---   admin        usuarios, respaldo, agenda, pacientes y avisos;
+-- Calcula el dígito verificador (módulo 11) de la parte numérica de un
+-- RUT: '0'..'9' o 'K'. Ej.: rut_digito_verificador(12345678) = '5'.
+CREATE OR REPLACE FUNCTION rut_digito_verificador(p_numero INTEGER)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+STRICT
+AS $$
+DECLARE
+    v_numero INTEGER := p_numero;
+    v_suma   INTEGER := 0;
+    v_factor INTEGER := 2;
+    v_resto  INTEGER;
+BEGIN
+    WHILE v_numero > 0 LOOP
+        v_suma := v_suma + (v_numero % 10) * v_factor;
+        v_numero := v_numero / 10;
+        v_factor := CASE WHEN v_factor = 7 THEN 2 ELSE v_factor + 1 END;
+    END LOOP;
+
+    v_resto := 11 - (v_suma % 11);
+
+    RETURN CASE v_resto
+               WHEN 11 THEN '0'
+               WHEN 10 THEN 'K'
+               ELSE v_resto::TEXT
+           END;
+END;
+$$;
+
+-- =========================================================
+-- USUARIOS Y PERFILES
+-- =========================================================
+-- Perfiles:
+--   admin        usuarios, respaldo, agenda, dueños, mascotas y avisos;
 --                lee (pero no escribe) datos clínicos.
---   recepcion    agenda, pacientes y avisos. Sin datos clínicos.
---   veterinario  agenda y pacientes en lectura; datos clínicos.
---   cliente      rol antiguo: se conserva solo para no romper filas
---                existentes. No tiene acceso a ningún dato.
--- password_hash guarda "scrypt$<sal>$<hash>". Las contraseñas antiguas
--- en texto plano se convierten a scrypt en el siguiente login.
+--   veterinario  sus citas y sus pacientes (mascotas con al menos una
+--                cita con él); escribe antecedentes y registros
+--                preventivos de esos pacientes.
+--   dueno        solo lectura de sus datos, sus mascotas, sus citas,
+--                su historial clínico y sus avisos.
+-- Cada cuenta de dueño o veterinario está vinculada a una (y solo una)
+-- persona: usuarios_vinculo_check obliga a esa coherencia.
+-- rut_provisorio marca las cuentas creadas con un RUT generado por la
+-- migración (70000000 + id / 80000000 + id) que el admin debe corregir.
+-- password_hash guarda "scrypt$<sal>$<hash>". Las contraseñas en texto
+-- plano (provisorias o antiguas) se convierten a scrypt en el login.
 CREATE TABLE usuarios (
-    id             INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    tipo           TEXT        NOT NULL
-                               CONSTRAINT usuarios_tipo_check
-                               CHECK (tipo IN ('admin', 'recepcion',
-                                               'veterinario', 'cliente')),
-    rut            TEXT        NOT NULL
-                               CHECK (rut ~ '^[0-9]{7,8}-[0-9Kk]$'),
-    password_hash  TEXT        NOT NULL
-                               CHECK (char_length(password_hash) > 0),
-    creado_en      TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tipo            TEXT        NOT NULL
+                                CONSTRAINT usuarios_tipo_check
+                                CHECK (tipo IN ('admin', 'veterinario',
+                                                'dueno')),
+    rut             TEXT        NOT NULL
+                                CHECK (rut ~ '^[0-9]{7,8}-[0-9Kk]$'),
+    password_hash   TEXT        NOT NULL
+                                CHECK (char_length(password_hash) > 0),
+    creado_en       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    dueno_id        INTEGER
+                                CONSTRAINT usuarios_dueno_id_key UNIQUE
+                                CONSTRAINT usuarios_dueno_id_fkey
+                                REFERENCES duenos (id)
+                                ON DELETE RESTRICT,
+    veterinario_id  INTEGER
+                                CONSTRAINT usuarios_veterinario_id_key UNIQUE
+                                CONSTRAINT usuarios_veterinario_id_fkey
+                                REFERENCES veterinarios (id)
+                                ON DELETE RESTRICT,
+    rut_provisorio  BOOLEAN     NOT NULL DEFAULT false,
+
+    CONSTRAINT usuarios_vinculo_check
+        CHECK ((tipo = 'dueno'
+                AND dueno_id IS NOT NULL AND veterinario_id IS NULL)
+            OR (tipo = 'veterinario'
+                AND veterinario_id IS NOT NULL AND dueno_id IS NULL)
+            OR (tipo = 'admin'
+                AND dueno_id IS NULL AND veterinario_id IS NULL))
 );
 
 -- ---------------------------------------------------------------------
@@ -471,7 +528,7 @@ CREATE TABLE usuarios (
 CREATE UNIQUE INDEX usuarios_rut_unico
     ON usuarios (upper(rut));
 
--- Filtrar por tipo de usuario (listar admins o clientes).
+-- Filtrar por tipo de usuario.
 CREATE INDEX usuarios_tipo_idx
     ON usuarios (tipo);
 
@@ -999,8 +1056,11 @@ $$;
 -- RESPALDO Y RESTAURACIÓN
 -- =========================================================
 -- El respaldo es un JSON con version, generado_en y el contenido de
--- cada tabla. Incluye usuarios con su tipo y hash de contraseña, para
--- conservar los permisos. Las sesiones no se respaldan.
+-- cada tabla. Incluye usuarios con su tipo, hash de contraseña, vínculo
+-- (dueno_id / veterinario_id) y rut_provisorio, para conservar los
+-- perfiles. Las sesiones no se respaldan.
+-- Versión 2: usuarios con perfiles. La versión 1 (anterior a los
+-- perfiles) ya no se puede restaurar.
 
 CREATE PROCEDURE sp_respaldo(
     INOUT p_datos JSONB
@@ -1009,7 +1069,7 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
     p_datos := jsonb_build_object(
-        'version', 1,
+        'version', 2,
         'generado_en', now(),
         'duenos', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
                          FROM duenos t), '[]'::jsonb),
@@ -1047,8 +1107,17 @@ DECLARE
     v_filas INTEGER;
 BEGIN
     -- 1. Validar la estructura.
-    IF jsonb_typeof(p_datos) IS DISTINCT FROM 'object'
-       OR (p_datos ->> 'version') IS DISTINCT FROM '1' THEN
+    IF jsonb_typeof(p_datos) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'El archivo no es un respaldo compatible.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    IF (p_datos ->> 'version') = '1' THEN
+        RAISE EXCEPTION 'El respaldo es del formato 1 (anterior a los perfiles admin, veterinario y dueño) y no se puede restaurar. Genera un respaldo nuevo.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    IF (p_datos ->> 'version') IS DISTINCT FROM '2' THEN
         RAISE EXCEPTION 'El archivo no es un respaldo compatible.'
             USING ERRCODE = 'check_violation';
     END IF;
@@ -1076,14 +1145,9 @@ BEGIN
         RESTART IDENTITY;
 
     -- 3. Insertar respetando las claves foráneas y conservando los id.
+    --    usuarios va después de duenos y veterinarios (dueno_id y
+    --    veterinario_id apuntan a ellas).
     p_resumen := '{}'::jsonb;
-
-    INSERT INTO usuarios (id, tipo, rut, password_hash, creado_en)
-    OVERRIDING SYSTEM VALUE
-    SELECT id, tipo, rut, password_hash, creado_en
-    FROM jsonb_populate_recordset(NULL::usuarios, p_datos -> 'usuarios');
-    GET DIAGNOSTICS v_filas = ROW_COUNT;
-    p_resumen := p_resumen || jsonb_build_object('usuarios', v_filas);
 
     INSERT INTO duenos (id, nombre, telefono, correo, creado_en, acepta_avisos)
     OVERRIDING SYSTEM VALUE
@@ -1098,6 +1162,15 @@ BEGIN
     FROM jsonb_populate_recordset(NULL::veterinarios, p_datos -> 'veterinarios');
     GET DIAGNOSTICS v_filas = ROW_COUNT;
     p_resumen := p_resumen || jsonb_build_object('veterinarios', v_filas);
+
+    INSERT INTO usuarios (id, tipo, rut, password_hash, creado_en,
+                          dueno_id, veterinario_id, rut_provisorio)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, tipo, rut, password_hash, creado_en,
+           dueno_id, veterinario_id, COALESCE(rut_provisorio, false)
+    FROM jsonb_populate_recordset(NULL::usuarios, p_datos -> 'usuarios');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('usuarios', v_filas);
 
     INSERT INTO mascotas (id, dueno_id, nombre, especie, raza, fecha_nacimiento, creado_en)
     OVERRIDING SYSTEM VALUE

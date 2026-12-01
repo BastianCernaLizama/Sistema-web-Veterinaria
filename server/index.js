@@ -1065,6 +1065,10 @@ app.post(
 // RESPALDO Y RESTAURACIÓN (solo admin)
 // ---------------------------------------------------------
 
+// Versión 2: usuarios con perfiles (dueno_id, veterinario_id,
+// rut_provisorio). Debe coincidir con sp_respaldo.
+const VERSION_RESPALDO = 2;
+
 const TABLAS_RESPALDO = [
   "duenos",
   "veterinarios",
@@ -1099,10 +1103,17 @@ app.post(
       });
     }
 
+    if (respaldo?.version === 1) {
+      return res.status(400).json({
+        error:
+          "El respaldo es del formato 1 (anterior a los perfiles admin, veterinario y dueño) y no se puede restaurar. Genera un respaldo nuevo.",
+      });
+    }
+
     const valido =
       respaldo &&
       typeof respaldo === "object" &&
-      respaldo.version === 1 &&
+      respaldo.version === VERSION_RESPALDO &&
       TABLAS_RESPALDO.every((t) => Array.isArray(respaldo[t]));
 
     if (!valido) {
