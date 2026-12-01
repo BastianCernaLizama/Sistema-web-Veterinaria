@@ -234,6 +234,11 @@ test("sin sesión, todas las rutas responden 401", async () => {
     ["GET", "/api/respaldo"],
     ["POST", "/api/restaurar"],
     ["POST", "/api/logout"],
+    ["GET", "/api/duenos/1/resumen-eliminacion"],
+    ["GET", "/api/veterinarios/1/resumen-eliminacion"],
+    ["POST", "/api/duenos/1/eliminar"],
+    ["POST", "/api/veterinarios/1/eliminar"],
+    ["POST", "/api/usuarios/1/eliminar"],
   ];
 
   for (const [metodo, ruta] of rutas) {
@@ -610,6 +615,255 @@ test("un dueño sin autorización o sin contacto no genera aviso", async () => {
 
   assert.equal((await avisosDe(sinAutorizacion.registroId)).length, 0);
   assert.equal((await avisosDe(sinContacto.registroId)).length, 0);
+});
+
+// ---------------------------------------------------------------------
+// Eliminación de dueños, veterinarios y administradores
+// ---------------------------------------------------------------------
+
+const eliminar = (token, ruta, password) =>
+  llamar("POST", ruta, { token, body: password === undefined ? {} : { password } });
+
+// Dueño con dos mascotas; la primera con una cita con un veterinario
+// nuevo, que le escribe un antecedente y un registro preventivo.
+async function escenarioEliminacion() {
+  const vet = await crearVeterinario();
+  const tokenVet = await login(vet.rut, vet.password);
+  const dueno = await crearDueno({ nombre: "Dueño a eliminar" });
+  const tokenDueno = await login(dueno.rut, dueno.password);
+  const mascota1 = await crearMascota(dueno.id, "Primera");
+  const mascota2 = await crearMascota(dueno.id, "Segunda");
+  const cita = await crearCita(mascota1, vet.id);
+
+  const nota = await llamar("POST", `/api/mascotas/${mascota1}/antecedentes`, {
+    token: tokenVet,
+    body: { nota: "Nota que sobrevive a su autor" },
+  });
+  assert.equal(nota.status, 201, nota.datos?.error);
+
+  const registro = await llamar("POST", `/api/mascotas/${mascota1}/preventivos`, {
+    token: tokenVet,
+    body: { tipo: "vacuna", fecha: fechaChile(-1), proxima_fecha: fechaChile(90) },
+  });
+  assert.equal(registro.status, 201, registro.datos?.error);
+
+  return {
+    vet,
+    tokenVet,
+    dueno,
+    tokenDueno,
+    mascota1,
+    mascota2,
+    cita,
+    notaId: nota.datos.id,
+    registroId: registro.datos.id,
+  };
+}
+
+test("con contraseña incorrecta, o sin ser admin, no se elimina nada", async () => {
+  const e = await escenarioEliminacion();
+  const rutas = [
+    `/api/duenos/${e.dueno.id}/eliminar`,
+    `/api/veterinarios/${e.vet.id}/eliminar`,
+  ];
+
+  for (const ruta of rutas) {
+    const mala = await eliminar(tokens.admin, ruta, "no-es-mi-clave");
+    assert.equal(mala.status, 403, ruta);
+    assert.match(mala.datos.error, /contraseña/i);
+
+    const sinClave = await eliminar(tokens.admin, ruta);
+    assert.equal(sinClave.status, 400, ruta);
+  }
+
+  // Veterinario y dueño: 403 aunque manden una contraseña (la del admin
+  // o la suya).
+  for (const [token, propia] of [
+    [tokens.vet1, cuentas.vet1.password],
+    [tokens.duenoA, cuentas.duenoA.password],
+  ]) {
+    for (const ruta of [...rutas, "/api/usuarios/1/eliminar"]) {
+      for (const password of [ADMIN_PASSWORD, propia]) {
+        const { status } = await eliminar(token, ruta, password);
+        assert.equal(status, 403, ruta);
+      }
+    }
+    for (const ruta of [
+      `/api/duenos/${e.dueno.id}/resumen-eliminacion`,
+      `/api/veterinarios/${e.vet.id}/resumen-eliminacion`,
+    ]) {
+      const { status } = await llamar("GET", ruta, { token });
+      assert.equal(status, 403, ruta);
+    }
+  }
+
+  // Todo sigue en su lugar y las sesiones siguen activas.
+  assert.ok((await get(tokens.admin, "/api/duenos")).some((d) => d.id === e.dueno.id));
+  assert.ok(
+    (await get(tokens.admin, "/api/veterinarios")).some((v) => v.id === e.vet.id),
+  );
+  assert.ok((await get(tokens.admin, "/api/citas")).some((c) => c.id === e.cita));
+  await get(e.tokenDueno, "/api/mascotas");
+  await get(e.tokenVet, "/api/citas");
+});
+
+test("eliminar un dueño borra en cascada sus mascotas, citas, historial y cuenta", async () => {
+  const e = await escenarioEliminacion();
+  const t = tokens.admin;
+
+  const resumen = await get(t, `/api/duenos/${e.dueno.id}/resumen-eliminacion`);
+  assert.equal(resumen.rut, e.dueno.rut);
+  assert.equal(resumen.mascotas, 2);
+  assert.equal(resumen.citas, 1);
+  assert.equal(resumen.antecedentes, 1);
+  assert.equal(resumen.registros_preventivos, 1);
+
+  const r = await eliminar(t, `/api/duenos/${e.dueno.id}/eliminar`, ADMIN_PASSWORD);
+  assert.equal(r.status, 200, r.datos?.error);
+  assert.equal(r.datos.eliminado.mascotas, 2);
+  assert.equal(r.datos.eliminado.citas, 1);
+  assert.equal(r.datos.eliminado.antecedentes, 1);
+  assert.equal(r.datos.eliminado.registros_preventivos, 1);
+  assert.equal(r.datos.eliminado.cuentas, 1);
+
+  assert.ok(!(await get(t, "/api/duenos")).some((d) => d.id === e.dueno.id));
+  const mascotas = await get(t, "/api/mascotas");
+  assert.ok(!mascotas.some((m) => [e.mascota1, e.mascota2].includes(m.id)));
+  assert.ok(!(await get(t, "/api/citas")).some((c) => c.id === e.cita));
+  assert.ok(!(await get(t, "/api/usuarios")).some((u) => u.rut === e.dueno.rut));
+  const ficha = await llamar("GET", `/api/mascotas/${e.mascota1}/antecedentes`, {
+    token: t,
+  });
+  assert.equal(ficha.status, 404);
+
+  // Su sesión deja de funcionar y ya no puede entrar.
+  const sesion = await llamar("GET", "/api/mascotas", { token: e.tokenDueno });
+  assert.equal(sesion.status, 401);
+  const entrar = await llamar("POST", "/api/login", {
+    body: { rut: e.dueno.rut, password: e.dueno.password },
+  });
+  assert.equal(entrar.status, 401);
+
+  // El veterinario sigue existiendo.
+  await get(e.tokenVet, "/api/citas");
+
+  // Ya no existe: 404.
+  const otraVez = await eliminar(t, `/api/duenos/${e.dueno.id}/eliminar`, ADMIN_PASSWORD);
+  assert.equal(otraVez.status, 404);
+  const resumenOtraVez = await llamar(
+    "GET",
+    `/api/duenos/${e.dueno.id}/resumen-eliminacion`,
+    { token: t },
+  );
+  assert.equal(resumenOtraVez.status, 404);
+});
+
+test("eliminar un veterinario borra sus citas y conserva lo que escribió, sin autor", async () => {
+  const e = await escenarioEliminacion();
+  const t = tokens.admin;
+
+  const resumen = await get(t, `/api/veterinarios/${e.vet.id}/resumen-eliminacion`);
+  assert.equal(resumen.rut, e.vet.rut);
+  assert.equal(resumen.citas, 1);
+
+  const r = await eliminar(t, `/api/veterinarios/${e.vet.id}/eliminar`, ADMIN_PASSWORD);
+  assert.equal(r.status, 200, r.datos?.error);
+  assert.equal(r.datos.eliminado.citas, 1);
+  assert.equal(r.datos.eliminado.cuentas, 1);
+  assert.equal(r.datos.eliminado.antecedentes_conservados, 1);
+  assert.equal(r.datos.eliminado.registros_conservados, 1);
+
+  assert.ok(!(await get(t, "/api/veterinarios")).some((v) => v.id === e.vet.id));
+  assert.ok(!(await get(t, "/api/citas")).some((c) => c.id === e.cita));
+
+  // El antecedente y el registro siguen ahí, con autor NULL.
+  const antecedentes = await get(t, `/api/mascotas/${e.mascota1}/antecedentes`);
+  const nota = antecedentes.find((a) => a.id === e.notaId);
+  assert.ok(nota, "el antecedente se conserva");
+  assert.equal(nota.autor_id, null);
+  assert.equal(nota.autor_rut, null);
+
+  const preventivos = await get(t, `/api/mascotas/${e.mascota1}/preventivos`);
+  const registro = preventivos.find((p) => p.id === e.registroId);
+  assert.ok(registro, "el registro preventivo se conserva");
+  assert.equal(registro.profesional_id, null);
+  assert.equal(registro.profesional_rut, null);
+
+  // El dueño sigue viendo su historial (sin datos del autor).
+  const propios = await get(e.tokenDueno, `/api/mascotas/${e.mascota1}/antecedentes`);
+  assert.ok(propios.some((a) => a.id === e.notaId));
+
+  // La sesión del veterinario eliminado deja de funcionar.
+  const sesion = await llamar("GET", "/api/citas", { token: e.tokenVet });
+  assert.equal(sesion.status, 401);
+
+  const otraVez = await eliminar(t, `/api/veterinarios/${e.vet.id}/eliminar`, ADMIN_PASSWORD);
+  assert.equal(otraVez.status, 404);
+});
+
+test("un admin no se elimina a sí mismo ni elimina cuentas que no son admin", async () => {
+  const t = tokens.admin;
+
+  const entrada = await llamar("POST", "/api/login", {
+    body: { rut: ADMIN_RUT, password: ADMIN_PASSWORD },
+  });
+  assert.equal(entrada.status, 200);
+  const miId = entrada.datos.id;
+
+  // A sí mismo: 400, aunque la contraseña sea correcta. Como quien
+  // elimina siempre es un admin distinto del eliminado, esto también
+  // impide dejar la base sin administradores (la base lo vuelve a
+  // comprobar en sp_eliminar_usuario_admin).
+  const yo = await eliminar(t, `/api/usuarios/${miId}/eliminar`, ADMIN_PASSWORD);
+  assert.equal(yo.status, 400);
+  await get(t, "/api/usuarios");
+
+  // Una cuenta de dueño no se borra por esta ruta (404) y sigue existiendo.
+  const usuarioDueno = (await get(t, "/api/usuarios")).find(
+    (u) => u.rut === cuentas.duenoB.rut,
+  );
+  const noAdmin = await eliminar(
+    t,
+    `/api/usuarios/${usuarioDueno.id}/eliminar`,
+    ADMIN_PASSWORD,
+  );
+  assert.equal(noAdmin.status, 404);
+  await get(tokens.duenoB, "/api/mascotas");
+
+  const noExiste = await eliminar(t, "/api/usuarios/999999999/eliminar", ADMIN_PASSWORD);
+  assert.equal(noExiste.status, 404);
+});
+
+test("un admin elimina a otro admin y la sesión del eliminado deja de funcionar", async () => {
+  const t = tokens.admin;
+  const rut = rutAlAzar();
+  const password = passwordAlAzar();
+
+  const creado = await llamar("POST", "/api/usuarios", {
+    token: t,
+    body: { rut, password },
+  });
+  assert.equal(creado.status, 201, creado.datos?.error);
+  const tokenOtro = await login(rut, password);
+
+  // El otro admin no puede eliminar a nadie con una contraseña ajena.
+  const ajena = await eliminar(
+    tokenOtro,
+    `/api/usuarios/${creado.datos.id}/eliminar`,
+    ADMIN_PASSWORD,
+  );
+  assert.equal(ajena.status, 400, "a sí mismo, aun con otra contraseña");
+
+  const mala = await eliminar(t, `/api/usuarios/${creado.datos.id}/eliminar`, password);
+  assert.equal(mala.status, 403, "la contraseña es la del admin que elimina");
+
+  const r = await eliminar(t, `/api/usuarios/${creado.datos.id}/eliminar`, ADMIN_PASSWORD);
+  assert.equal(r.status, 200, r.datos?.error);
+  assert.equal(r.datos.eliminado.cuentas, 1);
+
+  const sesion = await llamar("GET", "/api/usuarios", { token: tokenOtro });
+  assert.equal(sesion.status, 401);
+  assert.ok(!(await get(t, "/api/usuarios")).some((u) => u.id === creado.datos.id));
 });
 
 // ---------------------------------------------------------------------
