@@ -17,7 +17,7 @@ import {
 
 const formVacio = {
   duenoId: "",
-  dueno: { nombre: "", telefono: "", correo: "" },
+  dueno: { nombre: "", telefono: "", correo: "", acepta_avisos: false },
   mascotaId: "",
   mascota: { nombre: "", especie: "Perro", raza: "", fecha_nacimiento: "" },
   veterinario_id: "",
@@ -135,6 +135,7 @@ export default function Agenda({ puedeEditar }) {
             nombre: d.nombre.trim(),
             telefono: d.telefono.trim() ? limpiarTelefono(d.telefono) : null,
             correo: d.correo.trim() || null,
+            acepta_avisos: d.acepta_avisos,
           },
         });
         duenoId = String(creado.id);
@@ -364,6 +365,20 @@ export default function Agenda({ puedeEditar }) {
                       {errores.correo}
                     </span>
                   )}
+                </label>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={form.dueno.acepta_avisos}
+                    onChange={(e) => {
+                      const valor = e.target.checked;
+                      setForm((f) => ({
+                        ...f,
+                        dueno: { ...f.dueno, acepta_avisos: valor },
+                      }));
+                    }}
+                  />
+                  Autoriza recibir avisos
                 </label>
               </fieldset>
             )}

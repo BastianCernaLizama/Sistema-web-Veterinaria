@@ -52,3 +52,8 @@ section h2 { font-size: 1.25rem; color: var(--pino); margin: 0 0 12px; }
 .tabla { width: 100%; border-collapse: collapse; background: var(--papel); border: 1px solid var(--borde); }
 .tabla th, .tabla td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--borde); font-size: .875rem; vertical-align: top; }
 label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 400; }
+.cita.paciente { grid-template-columns: 1fr auto; }
+.mascotas { margin: 6px 0 0; padding-left: 18px; }
+.mascotas li { margin: 2px 0; }
+.acciones { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+form.buscador { margin-bottom: 12px; }

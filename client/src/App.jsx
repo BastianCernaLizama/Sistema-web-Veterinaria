@@ -3,6 +3,7 @@ import { api, borrarSesion, guardarSesion, leerSesion } from "./api.js";
 import { etiquetaRol } from "./util.js";
 import Agenda from "./Agenda.jsx";
 import Administracion from "./Administracion.jsx";
+import Pacientes from "./Pacientes.jsx";
 
 // ---------------------------------------------------------------------
 // Pestañas y roles que pueden verlas
@@ -13,6 +14,12 @@ const PESTANAS = [
     titulo: "Agenda",
     roles: ["admin", "recepcion", "veterinario"],
     vista: (u) => <Agenda puedeEditar={u.tipo !== "veterinario"} />,
+  },
+  {
+    id: "pacientes",
+    titulo: "Pacientes",
+    roles: ["admin", "recepcion", "veterinario"],
+    vista: (u) => <Pacientes puedeEditar={u.tipo !== "veterinario"} />,
   },
   {
     id: "administracion",

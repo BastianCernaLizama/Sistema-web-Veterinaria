@@ -77,4 +77,159 @@ BEGIN
 END;
 $$;
 
+-- =====================================================================
+-- ETAPA 2 · DUEÑOS Y MASCOTAS: EDICIÓN Y BÚSQUEDA
+-- =====================================================================
+
+ALTER TABLE duenos
+    ADD COLUMN IF NOT EXISTS acepta_avisos BOOLEAN NOT NULL DEFAULT false;
+
+-- Cambian las firmas (acepta_avisos y búsqueda): se borran las antiguas.
+DROP PROCEDURE IF EXISTS sp_crud_duenos(CHAR, INTEGER, TEXT, TEXT, TEXT, REFCURSOR);
+DROP PROCEDURE IF EXISTS sp_crud_mascotas(CHAR, INTEGER, INTEGER, TEXT, TEXT, TEXT, DATE, REFCURSOR);
+
+CREATE OR REPLACE PROCEDURE sp_crud_duenos(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_telefono TEXT,
+    IN p_correo TEXT,
+    IN p_acepta_avisos BOOLEAN,
+    IN p_busqueda TEXT,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    -- Texto a buscar (opcional), en minúsculas. NULL = sin filtro.
+    v_busqueda TEXT := lower(NULLIF(btrim(p_busqueda), ''));
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO duenos (nombre, telefono, correo, acepta_avisos)
+            VALUES (p_nombre, p_telefono, p_correo,
+                    COALESCE(p_acepta_avisos, false))
+            RETURNING id INTO p_id;
+
+        -- Busca sin distinguir mayúsculas en el nombre, correo o
+        -- teléfono del dueño, o en el nombre de alguna de sus mascotas.
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT d.*
+                FROM duenos d
+                WHERE (p_id IS NULL OR d.id = p_id)
+                  AND (v_busqueda IS NULL
+                       OR strpos(lower(d.nombre), v_busqueda) > 0
+                       OR strpos(lower(COALESCE(d.correo, '')), v_busqueda) > 0
+                       OR strpos(lower(COALESCE(d.telefono, '')), v_busqueda) > 0
+                       OR EXISTS (
+                           SELECT 1
+                           FROM mascotas m
+                           WHERE m.dueno_id = d.id
+                             AND strpos(lower(m.nombre), v_busqueda) > 0
+                       ))
+                ORDER BY d.nombre;
+
+        WHEN 'U' THEN
+            UPDATE duenos
+            SET nombre = p_nombre,
+                telefono = p_telefono,
+                correo = p_correo,
+                acepta_avisos = COALESCE(p_acepta_avisos, acepta_avisos)
+            WHERE id = p_id;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Dueño no encontrado.'
+                    USING ERRCODE = 'no_data_found';
+            END IF;
+
+        WHEN 'D' THEN
+            DELETE FROM duenos
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE sp_crud_mascotas(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_dueno_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_especie TEXT,
+    IN p_raza TEXT,
+    IN p_fecha_nacimiento DATE,
+    IN p_busqueda TEXT,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    -- Texto a buscar (opcional), en minúsculas. NULL = sin filtro.
+    v_busqueda TEXT := lower(NULLIF(btrim(p_busqueda), ''));
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO mascotas (
+                dueno_id,
+                nombre,
+                especie,
+                raza,
+                fecha_nacimiento
+            )
+            VALUES (
+                p_dueno_id,
+                p_nombre,
+                p_especie,
+                p_raza,
+                p_fecha_nacimiento
+            )
+            RETURNING id INTO p_id;
+
+        -- Busca sin distinguir mayúsculas en el nombre de la mascota o en
+        -- el nombre, correo o teléfono de su dueño.
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT m.*, d.nombre AS dueno
+                FROM mascotas m
+                JOIN duenos d
+                    ON d.id = m.dueno_id
+                WHERE (p_id IS NULL OR m.id = p_id)
+                  AND (v_busqueda IS NULL
+                       OR strpos(lower(m.nombre), v_busqueda) > 0
+                       OR strpos(lower(d.nombre), v_busqueda) > 0
+                       OR strpos(lower(COALESCE(d.correo, '')), v_busqueda) > 0
+                       OR strpos(lower(COALESCE(d.telefono, '')), v_busqueda) > 0)
+                ORDER BY m.nombre;
+
+        WHEN 'U' THEN
+            UPDATE mascotas
+            SET dueno_id = p_dueno_id,
+                nombre = p_nombre,
+                especie = p_especie,
+                raza = p_raza,
+                fecha_nacimiento = p_fecha_nacimiento
+            WHERE id = p_id;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Mascota no encontrada.'
+                    USING ERRCODE = 'no_data_found';
+            END IF;
+
+        WHEN 'D' THEN
+            DELETE FROM mascotas
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
 COMMIT;

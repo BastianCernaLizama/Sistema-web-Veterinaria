@@ -7,6 +7,10 @@ import pg from "pg";
 
 const scrypt = promisify(crypto.scrypt);
 
+// Las columnas DATE se devuelven como texto "AAAA-MM-DD", sin convertirlas
+// a Date de JavaScript (eso las desplazaba según la zona horaria).
+pg.types.setTypeParser(pg.types.builtins.DATE, (valor) => valor);
+
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: {
@@ -99,7 +103,16 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
   // Tipos explícitos para que PostgreSQL pueda resolver
   // correctamente los procedimientos almacenados.
   const tipos = {
-    sp_crud_duenos: ["char(1)", "integer", "text", "text", "text", "refcursor"],
+    sp_crud_duenos: [
+      "char(1)",
+      "integer",
+      "text",
+      "text",
+      "text",
+      "boolean",
+      "text",
+      "refcursor",
+    ],
 
     sp_crud_veterinarios: ["char(1)", "integer", "text", "text", "refcursor"],
 
@@ -111,6 +124,7 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "text",
       "text",
       "date",
+      "text",
       "refcursor",
     ],
 
@@ -317,16 +331,73 @@ app.post(
 );
 
 // ---------------------------------------------------------
+// VALIDACIÓN COMÚN
+// ---------------------------------------------------------
+
+const texto = (valor) => (typeof valor === "string" ? valor.trim() : "");
+
+const FECHA_VALIDA = /^\d{4}-\d{2}-\d{2}$/;
+
+// Id numérico de la URL (/api/.../:id). Devuelve null si no es válido.
+function idDeRuta(req) {
+  const id = Number(req.params.id);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+const idNoValido = (res) =>
+  res.status(400).json({ error: "El identificador no es válido." });
+
+// ---------------------------------------------------------
 // DUEÑOS
 // ---------------------------------------------------------
 
+const limpiarTelefono = (t) => t.replace(/[\s()-]/g, "");
+const TELEFONO_VALIDO = /^\+\d{11}$|^\d{9}$/;
+const CORREO_VALIDO = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+// Valida los datos de un dueño (alta y edición). Devuelve
+// { error } o { datos } ya limpios.
+function leerDueno(body) {
+  const nombre = texto(body.nombre);
+  const telefono = limpiarTelefono(texto(body.telefono));
+  const correo = texto(body.correo);
+
+  if (!nombre) {
+    return { error: "El nombre del dueño es obligatorio." };
+  }
+
+  if (telefono && !TELEFONO_VALIDO.test(telefono)) {
+    return {
+      error:
+        "El teléfono debe ser +56 seguido de 9 dígitos (+56912345678) o 9 dígitos (912345678).",
+    };
+  }
+
+  if (correo && !CORREO_VALIDO.test(correo)) {
+    return {
+      error: "Escribe un correo válido, por ejemplo nombre@dominio.cl.",
+    };
+  }
+
+  return {
+    datos: {
+      nombre,
+      telefono: telefono || null,
+      correo: correo || null,
+      acepta_avisos: body.acepta_avisos === true,
+    },
+  };
+}
+
+// GET /api/duenos?q=texto busca por nombre, correo o teléfono del dueño
+// o por el nombre de sus mascotas.
 app.get(
   "/api/duenos",
   permitir(...TODOS),
-  h(async (_req, res) => {
+  h(async (req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_duenos",
-      ["R", null, null, null, null, CURSOR],
+      ["R", null, null, null, null, null, texto(req.query.q) || null, CURSOR],
       true,
     );
 
@@ -338,29 +409,52 @@ app.post(
   "/api/duenos",
   permitir(...GESTION),
   h(async (req, res) => {
-    const { nombre, telefono, correo } = req.body;
+    const { error, datos } = leerDueno(req.body);
 
-    if (!nombre || !nombre.trim()) {
-      return res.status(400).json({
-        error: "El nombre del dueño es obligatorio.",
-      });
+    if (error) {
+      return res.status(400).json({ error });
     }
 
     const resultado = await ejecutarProcedimiento("sp_crud_duenos", [
       "C",
       null,
-      nombre.trim(),
-      telefono || null,
-      correo || null,
+      datos.nombre,
+      datos.telefono,
+      datos.correo,
+      datos.acepta_avisos,
+      null,
       null,
     ]);
 
-    res.status(201).json({
-      id: resultado.p_id,
-      nombre: nombre.trim(),
-      telefono: telefono || null,
-      correo: correo || null,
-    });
+    res.status(201).json({ id: resultado.p_id, ...datos });
+  }),
+);
+
+app.put(
+  "/api/duenos/:id",
+  permitir(...GESTION),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const { error, datos } = leerDueno(req.body);
+
+    if (error) {
+      return res.status(400).json({ error });
+    }
+
+    await ejecutarProcedimiento("sp_crud_duenos", [
+      "U",
+      id,
+      datos.nombre,
+      datos.telefono,
+      datos.correo,
+      datos.acepta_avisos,
+      null,
+      null,
+    ]);
+
+    res.json({ id, ...datos });
   }),
 );
 
@@ -368,13 +462,50 @@ app.post(
 // MASCOTAS
 // ---------------------------------------------------------
 
+// Valida los datos de una mascota (alta y edición).
+function leerMascota(body) {
+  const dueno_id = Number(body.dueno_id);
+  const nombre = texto(body.nombre);
+  const fecha_nacimiento = texto(body.fecha_nacimiento) || null;
+
+  if (!Number.isInteger(dueno_id) || dueno_id <= 0 || !nombre) {
+    return { error: "El dueño y el nombre de la mascota son obligatorios." };
+  }
+
+  if (fecha_nacimiento && !FECHA_VALIDA.test(fecha_nacimiento)) {
+    return { error: "La fecha de nacimiento no es válida." };
+  }
+
+  return {
+    datos: {
+      dueno_id,
+      nombre,
+      especie: texto(body.especie) || "Perro",
+      raza: texto(body.raza) || null,
+      fecha_nacimiento,
+    },
+  };
+}
+
+// GET /api/mascotas?q=texto busca por nombre de la mascota o por nombre,
+// correo o teléfono del dueño.
 app.get(
   "/api/mascotas",
   permitir(...TODOS),
-  h(async (_req, res) => {
+  h(async (req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_mascotas",
-      ["R", null, null, null, null, null, null, CURSOR],
+      [
+        "R",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        texto(req.query.q) || null,
+        CURSOR,
+      ],
       true,
     );
 
@@ -386,33 +517,54 @@ app.post(
   "/api/mascotas",
   permitir(...GESTION),
   h(async (req, res) => {
-    const { dueno_id, nombre, especie, raza, fecha_nacimiento } = req.body;
+    const { error, datos } = leerMascota(req.body);
 
-    if (!dueno_id || !nombre || !nombre.trim()) {
-      return res.status(400).json({
-        error: "El dueño y el nombre de la mascota son obligatorios.",
-      });
+    if (error) {
+      return res.status(400).json({ error });
     }
 
     const resultado = await ejecutarProcedimiento("sp_crud_mascotas", [
       "C",
       null,
-      Number(dueno_id),
-      nombre.trim(),
-      especie || "Perro",
-      raza || null,
-      fecha_nacimiento || null,
+      datos.dueno_id,
+      datos.nombre,
+      datos.especie,
+      datos.raza,
+      datos.fecha_nacimiento,
+      null,
       null,
     ]);
 
-    res.status(201).json({
-      id: resultado.p_id,
-      dueno_id: Number(dueno_id),
-      nombre: nombre.trim(),
-      especie: especie || "Perro",
-      raza: raza || null,
-      fecha_nacimiento: fecha_nacimiento || null,
-    });
+    res.status(201).json({ id: resultado.p_id, ...datos });
+  }),
+);
+
+app.put(
+  "/api/mascotas/:id",
+  permitir(...GESTION),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const { error, datos } = leerMascota(req.body);
+
+    if (error) {
+      return res.status(400).json({ error });
+    }
+
+    await ejecutarProcedimiento("sp_crud_mascotas", [
+      "U",
+      id,
+      datos.dueno_id,
+      datos.nombre,
+      datos.especie,
+      datos.raza,
+      datos.fecha_nacimiento,
+      null,
+      null,
+    ]);
+
+    res.json({ id, ...datos });
   }),
 );
 
