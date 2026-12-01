@@ -305,7 +305,7 @@ function ConfirmarEliminacion({ usuario, onListo, onCancelar }) {
               Se eliminará su cuenta de usuario y{" "}
               {resumen?.citas === 1 ? "su" : "sus"} {n("citas")}{" "}
               {resumen?.citas === 1 ? "cita" : "citas"}. Los antecedentes y
-              registros que escribió se conservan, sin autor.
+              registros que escribió se conservan.
             </p>
           )}
           {esAdmin && <p>Se eliminará su cuenta de administrador.</p>}
