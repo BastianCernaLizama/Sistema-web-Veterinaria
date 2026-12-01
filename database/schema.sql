@@ -679,4 +679,127 @@ BEGIN
 END;
 $$;
 
+-- =========================================================
+-- REGISTROS PREVENTIVOS (vacunas y desparasitación)
+-- =========================================================
+CREATE TABLE registros_preventivos (
+    id              INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    mascota_id      INTEGER     NOT NULL
+                                REFERENCES mascotas (id)
+                                ON DELETE RESTRICT
+                                ON UPDATE CASCADE,
+    tipo            TEXT        NOT NULL
+                                CHECK (tipo IN ('vacuna', 'desparasitacion')),
+    -- Fecha en que se aplicó. No puede ser futura (ver trigger).
+    fecha           DATE        NOT NULL,
+    profesional_id  INTEGER     NOT NULL
+                                REFERENCES usuarios (id)
+                                ON DELETE RESTRICT,
+    -- Fecha de la próxima dosis: origina los avisos de vencimiento.
+    proxima_fecha   DATE        NOT NULL,
+    creado_en       TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    CONSTRAINT registros_preventivos_proxima_posterior
+        CHECK (proxima_fecha > fecha)
+);
+
+-- Registros de una mascota, del más reciente al más antiguo.
+CREATE INDEX registros_preventivos_mascota_idx
+    ON registros_preventivos (mascota_id, fecha DESC);
+
+-- Búsqueda de vencimientos próximos para generar avisos.
+CREATE INDEX registros_preventivos_proxima_idx
+    ON registros_preventivos (proxima_fecha);
+
+-- Cubre la FK profesional_id.
+CREATE INDEX registros_preventivos_profesional_idx
+    ON registros_preventivos (profesional_id);
+
+-- La fecha de aplicación no puede ser futura. Se valida con un trigger
+-- porque un CHECK debe ser inmutable y current_date no lo es.
+-- current_date usa la zona horaria de la base (UTC en Supabase), que
+-- nunca va atrasada respecto de Chile: no rechaza fechas válidas.
+CREATE FUNCTION registros_preventivos_validar_fecha()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.fecha > current_date THEN
+        RAISE EXCEPTION 'La fecha de aplicación no puede ser futura.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER registros_preventivos_validar_fecha_trg
+    BEFORE INSERT OR UPDATE OF fecha
+    ON registros_preventivos
+    FOR EACH ROW
+    EXECUTE FUNCTION registros_preventivos_validar_fecha();
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: REGISTROS PREVENTIVOS
+-- =========================================================
+-- Operaciones:
+--   C  agregar un registro
+--   R  listar (por mascota y/o id), más reciente primero, con el RUT
+--      del profesional
+
+CREATE PROCEDURE sp_crud_registros_preventivos(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_mascota_id INTEGER,
+    IN p_tipo TEXT,
+    IN p_fecha DATE,
+    IN p_profesional_id INTEGER,
+    IN p_proxima_fecha DATE,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO registros_preventivos (
+                mascota_id,
+                tipo,
+                fecha,
+                profesional_id,
+                proxima_fecha
+            )
+            VALUES (
+                p_mascota_id,
+                p_tipo,
+                p_fecha,
+                p_profesional_id,
+                p_proxima_fecha
+            )
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT r.id,
+                       r.mascota_id,
+                       r.tipo,
+                       r.fecha,
+                       r.proxima_fecha,
+                       r.profesional_id,
+                       u.rut AS profesional_rut,
+                       r.creado_en
+                FROM registros_preventivos r
+                JOIN usuarios u
+                    ON u.id = r.profesional_id
+                WHERE (p_id IS NULL OR r.id = p_id)
+                  AND (p_mascota_id IS NULL OR r.mascota_id = p_mascota_id)
+                ORDER BY r.fecha DESC, r.id DESC;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
 COMMIT;

@@ -94,3 +94,18 @@ export const fechaHora = (iso) =>
     hour: "2-digit",
     minute: "2-digit",
   });
+
+// Fecha de hoy en la zona del navegador, "AAAA-MM-DD".
+export function hoyLocal() {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 10);
+}
+
+// "AAAA-MM-DD" -> "DD-MM-AAAA".
+export const fechaCorta = (s) => (s ? s.split("-").reverse().join("-") : "");
+
+export const etiquetaPreventivo = {
+  vacuna: "Vacuna",
+  desparasitacion: "Desparasitación",
+};

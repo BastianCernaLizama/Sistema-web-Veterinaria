@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
-import { fechaHora } from "./util.js";
+import {
+  etiquetaPreventivo,
+  fechaCorta,
+  fechaHora,
+  hoyLocal,
+} from "./util.js";
 
 // ---------------------------------------------------------------------
 // Antecedentes: historial clínico, más reciente primero.
@@ -82,6 +87,118 @@ function Antecedentes({ mascotaId, puedeEscribir }) {
 }
 
 // ---------------------------------------------------------------------
+// Vacunas y desparasitación. Solo el veterinario registra.
+// ---------------------------------------------------------------------
+const preventivoVacio = { tipo: "vacuna", fecha: "", proxima_fecha: "" };
+
+function Preventivos({ mascotaId, puedeEscribir }) {
+  const [lista, setLista] = useState([]);
+  const [form, setForm] = useState(preventivoVacio);
+  const [error, setError] = useState("");
+  const [enviando, setEnviando] = useState(false);
+
+  const cargar = () =>
+    api(`/api/mascotas/${mascotaId}/preventivos`)
+      .then(setLista)
+      .catch((err) => setError(err.message));
+
+  useEffect(() => {
+    cargar();
+  }, [mascotaId]);
+
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+
+  const agregar = async (e) => {
+    e.preventDefault();
+    setError("");
+    if (!form.fecha || !form.proxima_fecha) {
+      setError("Indica la fecha de aplicación y la próxima fecha.");
+      return;
+    }
+    if (form.fecha > hoyLocal()) {
+      setError("La fecha de aplicación no puede ser futura.");
+      return;
+    }
+    if (form.proxima_fecha <= form.fecha) {
+      setError("La próxima fecha debe ser posterior a la fecha de aplicación.");
+      return;
+    }
+    setEnviando(true);
+    try {
+      await api(`/api/mascotas/${mascotaId}/preventivos`, {
+        method: "POST",
+        body: form,
+      });
+      setForm(preventivoVacio);
+      cargar();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setEnviando(false);
+    }
+  };
+
+  return (
+    <aside aria-label="Vacunas y desparasitación">
+      <h2>Vacunas y desparasitación</h2>
+      {puedeEscribir && (
+        <form onSubmit={agregar} className="simple" noValidate>
+          <label>
+            Tipo
+            <select value={form.tipo} onChange={set("tipo")}>
+              <option value="vacuna">Vacuna</option>
+              <option value="desparasitacion">Desparasitación</option>
+            </select>
+          </label>
+          <label>
+            Fecha de aplicación
+            <input
+              type="date"
+              required
+              max={hoyLocal()}
+              value={form.fecha}
+              onChange={set("fecha")}
+            />
+          </label>
+          <label>
+            Próxima fecha
+            <input
+              type="date"
+              required
+              min={form.fecha || undefined}
+              value={form.proxima_fecha}
+              onChange={set("proxima_fecha")}
+            />
+          </label>
+          <button className="primario" type="submit" disabled={enviando}>
+            {enviando ? "Guardando…" : "Registrar"}
+          </button>
+        </form>
+      )}
+      {error && (
+        <p className="msg error" role="alert">
+          {error}
+        </p>
+      )}
+      {lista.length === 0 && !error && (
+        <p className="vacio">Sin registros.</p>
+      )}
+      {lista.map((r) => (
+        <article className="nota" key={r.id}>
+          <p>
+            <strong>{etiquetaPreventivo[r.tipo] ?? r.tipo}</strong> ·{" "}
+            {fechaCorta(r.fecha)}
+          </p>
+          <span className="meta">
+            Próxima: {fechaCorta(r.proxima_fecha)} · {r.profesional_rut}
+          </span>
+        </article>
+      ))}
+    </aside>
+  );
+}
+
+// ---------------------------------------------------------------------
 // Ficha de la mascota (veterinario y admin)
 // ---------------------------------------------------------------------
 export default function FichaMascota({ mascota, puedeEscribir, onVolver }) {
@@ -102,6 +219,7 @@ export default function FichaMascota({ mascota, puedeEscribir, onVolver }) {
         </p>
       </div>
       <Antecedentes mascotaId={mascota.id} puedeEscribir={puedeEscribir} />
+      <Preventivos mascotaId={mascota.id} puedeEscribir={puedeEscribir} />
     </main>
   );
 }

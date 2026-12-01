@@ -159,6 +159,17 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "text",
       "refcursor",
     ],
+
+    sp_crud_registros_preventivos: [
+      "char(1)",
+      "integer",
+      "integer",
+      "text",
+      "date",
+      "integer",
+      "date",
+      "refcursor",
+    ],
   };
 
   try {
@@ -355,6 +366,19 @@ function idDeRuta(req) {
 
 const idNoValido = (res) =>
   res.status(400).json({ error: "El identificador no es válido." });
+
+// "AAAA-MM-DD" que además existe en el calendario (rechaza 2025-02-30).
+function fechaValida(valor) {
+  if (typeof valor !== "string" || !FECHA_VALIDA.test(valor)) return false;
+  const d = new Date(`${valor}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === valor;
+}
+
+// Fecha de hoy en Chile, "AAAA-MM-DD" (el servidor puede estar en UTC).
+const hoyChile = () =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: "America/Santiago" }).format(
+    new Date(),
+  );
 
 // ---------------------------------------------------------
 // DUEÑOS
@@ -628,6 +652,81 @@ app.post(
       nota,
       autor_id: req.usuario.id,
       autor_rut: req.usuario.rut,
+    });
+  }),
+);
+
+// ---------------------------------------------------------
+// REGISTROS PREVENTIVOS (vacunas y desparasitación)
+// ---------------------------------------------------------
+
+const TIPOS_PREVENTIVOS = ["vacuna", "desparasitacion"];
+
+// Lectura: veterinario y admin.
+app.get(
+  "/api/mascotas/:id/preventivos",
+  permitir(VETERINARIO, ADMIN),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const rows = await ejecutarProcedimiento(
+      "sp_crud_registros_preventivos",
+      ["R", null, id, null, null, null, null, CURSOR],
+      true,
+    );
+
+    res.json(rows);
+  }),
+);
+
+// Escritura: solo el veterinario. El profesional sale de la sesión.
+app.post(
+  "/api/mascotas/:id/preventivos",
+  permitir(VETERINARIO),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const { tipo, fecha, proxima_fecha } = req.body;
+
+    if (!TIPOS_PREVENTIVOS.includes(tipo)) {
+      return res
+        .status(400)
+        .json({ error: "El tipo debe ser vacuna o desparasitación." });
+    }
+
+    if (!fechaValida(fecha) || !fechaValida(proxima_fecha)) {
+      return res.status(400).json({
+        error: "Indica una fecha de aplicación y una próxima fecha válidas.",
+      });
+    }
+
+    if (fecha > hoyChile()) {
+      return res
+        .status(400)
+        .json({ error: "La fecha de aplicación no puede ser futura." });
+    }
+
+    if (proxima_fecha <= fecha) {
+      return res.status(400).json({
+        error: "La próxima fecha debe ser posterior a la fecha de aplicación.",
+      });
+    }
+
+    const resultado = await ejecutarProcedimiento(
+      "sp_crud_registros_preventivos",
+      ["C", null, id, tipo, fecha, req.usuario.id, proxima_fecha, null],
+    );
+
+    res.status(201).json({
+      id: resultado.p_id,
+      mascota_id: id,
+      tipo,
+      fecha,
+      proxima_fecha,
+      profesional_id: req.usuario.id,
+      profesional_rut: req.usuario.rut,
     });
   }),
 );
