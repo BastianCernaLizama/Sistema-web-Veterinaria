@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
 import { especies, limpiarTelefono, validarDueno } from "./util.js";
+import FichaMascota from "./FichaMascota.jsx";
 
 const duenoVacio = { nombre: "", telefono: "", correo: "", acepta_avisos: false };
 const mascotaVacia = {
@@ -231,8 +232,14 @@ function FormMascota({ inicial, duenos, onGuardado, onCancelar }) {
 // ---------------------------------------------------------------------
 // Pacientes: búsqueda, lista de dueños con sus mascotas y edición.
 // puedeEditar: admin y recepción. El veterinario solo consulta.
+// puedeVerFicha: veterinario y admin (datos clínicos).
+// puedeEscribirFicha: solo el veterinario.
 // ---------------------------------------------------------------------
-export default function Pacientes({ puedeEditar }) {
+export default function Pacientes({
+  puedeEditar,
+  puedeVerFicha,
+  puedeEscribirFicha,
+}) {
   const [q, setQ] = useState("");
   const [duenos, setDuenos] = useState([]);
   const [todos, setTodos] = useState([]);
@@ -242,6 +249,8 @@ export default function Pacientes({ puedeEditar }) {
   const [ok, setOk] = useState("");
   // null | { tipo: "dueno" | "mascota", datos }
   const [editor, setEditor] = useState(null);
+  // Mascota cuya ficha clínica se está mostrando.
+  const [ficha, setFicha] = useState(null);
 
   const cargar = async (texto = q) => {
     setCargando(true);
@@ -279,6 +288,16 @@ export default function Pacientes({ puedeEditar }) {
   };
 
   const mascotasDe = (duenoId) => mascotas.filter((m) => m.dueno_id === duenoId);
+
+  if (ficha) {
+    return (
+      <FichaMascota
+        mascota={ficha}
+        puedeEscribir={puedeEscribirFicha}
+        onVolver={() => setFicha(null)}
+      />
+    );
+  }
 
   return (
     <main>
@@ -339,6 +358,11 @@ export default function Pacientes({ puedeEditar }) {
                     <li key={m.id}>
                       {m.nombre} <span className="especie">{m.especie}</span>
                       {m.raza && <span className="meta"> · {m.raza}</span>}
+                      {puedeVerFicha && (
+                        <button className="link" onClick={() => setFicha(m)}>
+                          Ver ficha
+                        </button>
+                      )}
                       {puedeEditar && (
                         <button
                           className="link"

@@ -150,6 +150,15 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
     ],
 
     sp_crud_sesiones: ["char(1)", "integer", "text", "integer", "refcursor"],
+
+    sp_crud_antecedentes: [
+      "char(1)",
+      "integer",
+      "integer",
+      "integer",
+      "text",
+      "refcursor",
+    ],
   };
 
   try {
@@ -565,6 +574,61 @@ app.put(
     ]);
 
     res.json({ id, ...datos });
+  }),
+);
+
+// ---------------------------------------------------------
+// ANTECEDENTES (datos clínicos)
+// ---------------------------------------------------------
+
+// Lectura: veterinario y admin. Más reciente primero, con RUT del autor.
+app.get(
+  "/api/mascotas/:id/antecedentes",
+  permitir(VETERINARIO, ADMIN),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const rows = await ejecutarProcedimiento(
+      "sp_crud_antecedentes",
+      ["R", null, id, null, null, CURSOR],
+      true,
+    );
+
+    res.json(rows);
+  }),
+);
+
+// Escritura: solo el veterinario. El autor sale de la sesión.
+app.post(
+  "/api/mascotas/:id/antecedentes",
+  permitir(VETERINARIO),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const nota = texto(req.body.nota);
+
+    if (!nota) {
+      return res.status(400).json({ error: "La nota no puede estar vacía." });
+    }
+
+    const resultado = await ejecutarProcedimiento("sp_crud_antecedentes", [
+      "C",
+      null,
+      id,
+      req.usuario.id,
+      nota,
+      null,
+    ]);
+
+    res.status(201).json({
+      id: resultado.p_id,
+      mascota_id: id,
+      nota,
+      autor_id: req.usuario.id,
+      autor_rut: req.usuario.rut,
+    });
   }),
 );
 

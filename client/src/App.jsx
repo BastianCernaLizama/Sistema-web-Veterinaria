@@ -19,7 +19,13 @@ const PESTANAS = [
     id: "pacientes",
     titulo: "Pacientes",
     roles: ["admin", "recepcion", "veterinario"],
-    vista: (u) => <Pacientes puedeEditar={u.tipo !== "veterinario"} />,
+    vista: (u) => (
+      <Pacientes
+        puedeEditar={u.tipo !== "veterinario"}
+        puedeVerFicha={u.tipo !== "recepcion"}
+        puedeEscribirFicha={u.tipo === "veterinario"}
+      />
+    ),
   },
   {
     id: "administracion",

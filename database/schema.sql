@@ -603,4 +603,80 @@ BEGIN
 END;
 $$;
 
+-- =========================================================
+-- ANTECEDENTES (historial clínico de la mascota)
+-- =========================================================
+-- Solo el veterinario agrega notas. No se editan ni se borran: el
+-- historial se conserva completo, con autor y fecha.
+CREATE TABLE antecedentes (
+    id          INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    mascota_id  INTEGER     NOT NULL
+                            REFERENCES mascotas (id)
+                            ON DELETE RESTRICT
+                            ON UPDATE CASCADE,
+    autor_id    INTEGER     NOT NULL
+                            REFERENCES usuarios (id)
+                            ON DELETE RESTRICT,
+    nota        TEXT        NOT NULL
+                            CHECK (char_length(btrim(nota)) > 0),
+    creado_en   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Historial de una mascota, del más reciente al más antiguo.
+CREATE INDEX antecedentes_mascota_idx
+    ON antecedentes (mascota_id, creado_en DESC);
+
+-- Cubre la FK autor_id.
+CREATE INDEX antecedentes_autor_idx
+    ON antecedentes (autor_id);
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: ANTECEDENTES
+-- =========================================================
+-- Operaciones:
+--   C  agregar una nota
+--   R  listar (por mascota y/o id), más reciente primero, con el RUT
+--      del autor
+-- No hay U ni D a propósito.
+
+CREATE PROCEDURE sp_crud_antecedentes(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_mascota_id INTEGER,
+    IN p_autor_id INTEGER,
+    IN p_nota TEXT,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO antecedentes (mascota_id, autor_id, nota)
+            VALUES (p_mascota_id, p_autor_id, p_nota)
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT a.id,
+                       a.mascota_id,
+                       a.nota,
+                       a.creado_en,
+                       a.autor_id,
+                       u.rut AS autor_rut
+                FROM antecedentes a
+                JOIN usuarios u
+                    ON u.id = a.autor_id
+                WHERE (p_id IS NULL OR a.id = p_id)
+                  AND (p_mascota_id IS NULL OR a.mascota_id = p_mascota_id)
+                ORDER BY a.creado_en DESC, a.id DESC;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
 COMMIT;
