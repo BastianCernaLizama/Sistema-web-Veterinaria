@@ -201,6 +201,14 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "integer", // p_filtro_dueno_id
       "refcursor",
     ],
+
+    sp_resumen_eliminacion: ["text", "integer", "jsonb"],
+
+    sp_eliminar_dueno: ["integer", "jsonb"],
+
+    sp_eliminar_veterinario: ["integer", "jsonb"],
+
+    sp_eliminar_usuario_admin: ["integer", "jsonb"],
   };
 
   try {
@@ -1319,6 +1327,115 @@ app.patch(
 );
 
 // ---------------------------------------------------------
+// ELIMINAR DUEÑOS, VETERINARIOS Y ADMINISTRADORES (solo admin)
+// ---------------------------------------------------------
+
+// Borrado en cascada e irreversible. Va por POST con cuerpo JSON
+// { password } (nunca en la URL): la contraseña es la del admin de la
+// SESIÓN y se verifica igual que en el login. No se registra en logs.
+
+// Responde 400/403 y devuelve false si la contraseña falta o no coincide.
+async function confirmarPassword(req, res) {
+  const password = req.body?.password;
+
+  if (typeof password !== "string" || !password) {
+    res.status(400).json({ error: "Ingresa tu contraseña para confirmar." });
+    return false;
+  }
+
+  const [cuenta] = await ejecutarProcedimiento(
+    "sp_crud_usuarios",
+    ["L", null, null, req.usuario.rut, null, CURSOR],
+    true,
+  );
+
+  const ok =
+    cuenta?.id === req.usuario.id &&
+    (await verificarPassword(password, cuenta.password_hash)).ok;
+
+  if (!ok) {
+    res
+      .status(403)
+      .json({ error: "La contraseña es incorrecta. No se eliminó nada." });
+    return false;
+  }
+
+  return true;
+}
+
+// Conteos para la confirmación (no borra nada). tipo: "dueno" | "veterinario".
+const rutaResumenEliminacion = (tipo) =>
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const { p_resumen } = await ejecutarProcedimiento(
+      "sp_resumen_eliminacion",
+      [tipo, id, null],
+    );
+
+    res.json(p_resumen);
+  });
+
+// Elimina con el procedimiento indicado y responde 200 con el resumen de
+// lo eliminado. P0002 (no existe) -> 404 vía h().
+const rutaEliminar = (procedimiento) =>
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    if (procedimiento === "sp_eliminar_usuario_admin" && id === req.usuario.id) {
+      return res
+        .status(400)
+        .json({ error: "No puedes eliminar tu propia cuenta." });
+    }
+
+    if (!(await confirmarPassword(req, res))) return;
+
+    const { p_resumen } = await ejecutarProcedimiento(procedimiento, [
+      id,
+      null,
+    ]);
+
+    res.json({ ok: true, eliminado: p_resumen });
+  });
+
+app.get(
+  "/api/duenos/:id/resumen-eliminacion",
+  permitir(ADMIN),
+  rutaResumenEliminacion("dueno"),
+);
+
+app.get(
+  "/api/veterinarios/:id/resumen-eliminacion",
+  permitir(ADMIN),
+  rutaResumenEliminacion("veterinario"),
+);
+
+// Dueño: su cuenta, sus mascotas y sus citas, antecedentes, registros
+// preventivos y avisos.
+app.post(
+  "/api/duenos/:id/eliminar",
+  permitir(ADMIN),
+  rutaEliminar("sp_eliminar_dueno"),
+);
+
+// Veterinario: su cuenta y sus citas. Lo que escribió queda sin autor.
+app.post(
+  "/api/veterinarios/:id/eliminar",
+  permitir(ADMIN),
+  rutaEliminar("sp_eliminar_veterinario"),
+);
+
+// Solo cuentas de tipo admin (otro tipo -> 404). Ni uno mismo ni el
+// último administrador.
+app.post(
+  "/api/usuarios/:id/eliminar",
+  permitir(ADMIN),
+  rutaEliminar("sp_eliminar_usuario_admin"),
+);
+
+// ---------------------------------------------------------
 // RESPALDO Y RESTAURACIÓN (solo admin)
 // ---------------------------------------------------------
 
@@ -1487,7 +1604,11 @@ app.post(
 
 // Errores del lector de JSON (cuerpo mal formado o demasiado grande).
 app.use((err, _req, res, _next) => {
-  console.error(err);
+  // Un JSON mal formado no se registra completo: su mensaje y err.body
+  // incluyen el texto recibido, que puede traer una contraseña.
+  console.error(
+    err.type === "entity.parse.failed" ? "Cuerpo JSON mal formado." : err,
+  );
 
   res.status(err.status || 500).json({
     error:
