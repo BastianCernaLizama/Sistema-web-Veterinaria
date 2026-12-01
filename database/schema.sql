@@ -47,7 +47,6 @@ CREATE TABLE veterinarios (
 
 -- ---------------------------------------------------------------------
 -- Tabla: mascotas
--- Cada mascota pertenece a un único dueño.
 -- ---------------------------------------------------------------------
 CREATE TABLE mascotas (
     id                INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -97,9 +96,6 @@ CREATE TABLE citas (
     creada_en         TIMESTAMPTZ NOT NULL DEFAULT now(),
     actualizada_en    TIMESTAMPTZ NOT NULL DEFAULT now(),
 
-    -- Un veterinario no puede tener dos citas activas que se solapen.
-    -- Solo participan los estados que bloquean horario.
-    -- El rango [) permite que una cita empiece justo cuando termina otra.
     CONSTRAINT citas_sin_solapamiento_veterinario
         EXCLUDE USING gist (
             veterinario_id WITH =,
@@ -158,5 +154,326 @@ CREATE INDEX citas_mascota_fecha_idx
 -- Filtrar por estado y, dentro de cada estado, ordenar por fecha.
 CREATE INDEX citas_estado_fecha_idx
     ON citas (estado, fecha_hora);
+
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: DUEÑOS
+-- =========================================================
+
+CREATE PROCEDURE sp_crud_duenos(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_telefono TEXT,
+    IN p_correo TEXT,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO duenos (nombre, telefono, correo)
+            VALUES (p_nombre, p_telefono, p_correo)
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT *
+                FROM duenos
+                WHERE p_id IS NULL OR id = p_id
+                ORDER BY nombre;
+
+        WHEN 'U' THEN
+            UPDATE duenos
+            SET nombre = p_nombre,
+                telefono = p_telefono,
+                correo = p_correo
+            WHERE id = p_id;
+
+        WHEN 'D' THEN
+            DELETE FROM duenos
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: VETERINARIOS
+-- =========================================================
+
+CREATE PROCEDURE sp_crud_veterinarios(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_especialidad TEXT,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO veterinarios (nombre, especialidad)
+            VALUES (p_nombre, p_especialidad)
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT *
+                FROM veterinarios
+                WHERE p_id IS NULL OR id = p_id
+                ORDER BY nombre;
+
+        WHEN 'U' THEN
+            UPDATE veterinarios
+            SET nombre = p_nombre,
+                especialidad = p_especialidad
+            WHERE id = p_id;
+
+        WHEN 'D' THEN
+            DELETE FROM veterinarios
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: MASCOTAS
+-- =========================================================
+
+CREATE PROCEDURE sp_crud_mascotas(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_dueno_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_especie TEXT,
+    IN p_raza TEXT,
+    IN p_fecha_nacimiento DATE,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO mascotas (
+                dueno_id,
+                nombre,
+                especie,
+                raza,
+                fecha_nacimiento
+            )
+            VALUES (
+                p_dueno_id,
+                p_nombre,
+                p_especie,
+                p_raza,
+                p_fecha_nacimiento
+            )
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT *
+                FROM mascotas
+                WHERE p_id IS NULL OR id = p_id
+                ORDER BY nombre;
+
+        WHEN 'U' THEN
+            UPDATE mascotas
+            SET dueno_id = p_dueno_id,
+                nombre = p_nombre,
+                especie = p_especie,
+                raza = p_raza,
+                fecha_nacimiento = p_fecha_nacimiento
+            WHERE id = p_id;
+
+        WHEN 'D' THEN
+            DELETE FROM mascotas
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: CITAS
+-- =========================================================
+
+CREATE PROCEDURE sp_crud_citas(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_mascota_id INTEGER,
+    IN p_veterinario_id INTEGER,
+    IN p_fecha_hora TIMESTAMPTZ,
+    IN p_duracion_minutos INTEGER,
+    IN p_motivo TEXT,
+    IN p_estado TEXT,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO citas (
+                mascota_id,
+                veterinario_id,
+                fecha_hora,
+                duracion_minutos,
+                motivo,
+                estado
+            )
+            VALUES (
+                p_mascota_id,
+                p_veterinario_id,
+                p_fecha_hora,
+                p_duracion_minutos,
+                p_motivo,
+                COALESCE(p_estado, 'programada')
+            )
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT
+                    c.*,
+                    v.nombre AS veterinario,
+                    m.nombre AS mascota,
+                    m.especie,
+                    d.nombre AS dueno,
+                    d.telefono
+                FROM citas c
+                JOIN veterinarios v
+                    ON v.id = c.veterinario_id
+                JOIN mascotas m
+                    ON m.id = c.mascota_id
+                JOIN duenos d
+                    ON d.id = m.dueno_id
+                WHERE p_id IS NULL OR c.id = p_id
+                ORDER BY c.fecha_hora;
+
+        WHEN 'U' THEN
+            UPDATE citas
+            SET mascota_id = p_mascota_id,
+                veterinario_id = p_veterinario_id,
+                fecha_hora = p_fecha_hora,
+                duracion_minutos = p_duracion_minutos,
+                motivo = p_motivo,
+                estado = p_estado
+            WHERE id = p_id;
+
+        WHEN 'D' THEN
+            DELETE FROM citas
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+
+CREATE TABLE usuarios (
+    id             INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tipo           TEXT        NOT NULL
+                               CHECK (tipo IN ('admin', 'cliente')),
+    rut            TEXT        NOT NULL
+                               CHECK (rut ~ '^[0-9]{7,8}-[0-9Kk]$'),
+    password_hash  TEXT        NOT NULL
+                               CHECK (char_length(password_hash) > 0),
+    creado_en      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------
+-- Índices
+-- ---------------------------------------------------------------------
+-- Un RUT no puede repetirse, sin distinguir mayúsculas (k / K).
+-- Este índice también sirve para buscar al usuario en el login.
+CREATE UNIQUE INDEX usuarios_rut_unico
+    ON usuarios (upper(rut));
+
+-- Filtrar por tipo de usuario (listar admins o clientes).
+CREATE INDEX usuarios_tipo_idx
+    ON usuarios (tipo);
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: USUARIOS
+-- =========================================================
+-- Operaciones:
+--   C  crear usuario
+--   R  listar o leer usuario (sin password_hash)
+--   L  buscar por RUT para el login (incluye password_hash)
+--   U  actualizar (si p_password_hash es NULL, conserva la actual)
+--   D  eliminar
+
+CREATE PROCEDURE sp_crud_usuarios(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_tipo TEXT,
+    IN p_rut TEXT,
+    IN p_password_hash TEXT,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO usuarios (tipo, rut, password_hash)
+            VALUES (p_tipo, p_rut, p_password_hash)
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT id, tipo, rut, creado_en
+                FROM usuarios
+                WHERE p_id IS NULL OR id = p_id
+                ORDER BY rut;
+
+        WHEN 'L' THEN
+            OPEN p_resultado FOR
+                SELECT id, tipo, rut, password_hash
+                FROM usuarios
+                WHERE upper(rut) = upper(p_rut);
+
+        WHEN 'U' THEN
+            UPDATE usuarios
+            SET tipo = p_tipo,
+                rut = p_rut,
+                password_hash = COALESCE(p_password_hash, password_hash)
+            WHERE id = p_id;
+
+        WHEN 'D' THEN
+            DELETE FROM usuarios
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
 
 COMMIT;
