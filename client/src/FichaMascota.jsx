@@ -81,7 +81,8 @@ function Antecedentes({ mascotaId, puedeEscribir }) {
           <p>{a.nota}</p>
           <span className="meta">
             {fechaHora(a.creado_en)}
-            {a.autor_rut && ` · ${a.autor_rut}`}
+            {/* El dueño no recibe el autor; NULL = cuenta eliminada. */}
+            {"autor_rut" in a && ` · ${a.autor_rut ?? "autor eliminado"}`}
           </span>
         </article>
       ))}
@@ -194,7 +195,8 @@ function Preventivos({ mascotaId, puedeEscribir }) {
           </p>
           <span className="meta">
             Próxima: {fechaCorta(r.proxima_fecha)}
-            {r.profesional_rut && ` · ${r.profesional_rut}`}
+            {"profesional_rut" in r &&
+              ` · ${r.profesional_rut ?? "autor eliminado"}`}
           </span>
         </article>
       ))}

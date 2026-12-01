@@ -187,11 +187,12 @@ export default function Vencimientos() {
                         </span>
                       </>
                     )}
-                    {a.responsable_rut && (
+                    {a.gestionado_en && (
                       <>
                         <br />
                         <span className="meta">
-                          {a.responsable_rut} · {fechaHora(a.gestionado_en)}
+                          {a.responsable_rut ?? "responsable eliminado"} ·{" "}
+                          {fechaHora(a.gestionado_en)}
                         </span>
                       </>
                     )}

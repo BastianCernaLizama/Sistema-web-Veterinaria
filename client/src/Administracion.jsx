@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "./api.js";
+import { api, leerSesion } from "./api.js";
 import {
   ERROR_PASSWORD,
   ERROR_RUT,
@@ -206,6 +206,146 @@ function EditarUsuario({ usuario, campo, onListo, onCancelar }) {
 }
 
 // ---------------------------------------------------------------------
+// Eliminar un dueño, veterinario o administrador (cascada, irreversible).
+// Muestra qué se borrará y pide la contraseña del admin que elimina.
+// ---------------------------------------------------------------------
+const plural = (n, singular, pluralTexto) =>
+  `${n} ${n === 1 ? singular : pluralTexto}`;
+
+function rutaEliminacion(usuario) {
+  if (usuario.tipo === "dueno") return `/api/duenos/${usuario.dueno_id}`;
+  if (usuario.tipo === "veterinario")
+    return `/api/veterinarios/${usuario.veterinario_id}`;
+  return `/api/usuarios/${usuario.id}`;
+}
+
+function mensajeEliminado(usuario, e) {
+  const quien = usuario.nombre ?? usuario.rut;
+  if (usuario.tipo === "dueno") {
+    return (
+      `Dueño ${quien} eliminado junto con ${plural(e.mascotas, "mascota", "mascotas")}, ` +
+      `${plural(e.citas, "cita", "citas")}, ${plural(e.antecedentes, "antecedente", "antecedentes")} ` +
+      `y ${plural(e.registros_preventivos, "registro", "registros")}.`
+    );
+  }
+  if (usuario.tipo === "veterinario") {
+    return `Veterinario ${quien} eliminado junto con ${plural(e.citas, "cita", "citas")}.`;
+  }
+  return `Administrador ${usuario.rut} eliminado.`;
+}
+
+function ConfirmarEliminacion({ usuario, onListo, onCancelar }) {
+  const ruta = rutaEliminacion(usuario);
+  const esAdmin = usuario.tipo === "admin";
+  const [resumen, setResumen] = useState(null);
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [enviando, setEnviando] = useState(false);
+
+  useEffect(() => {
+    if (esAdmin) return;
+    api(`${ruta}/resumen-eliminacion`)
+      .then(setResumen)
+      .catch((err) => setError(err.message));
+  }, [ruta, esAdmin]);
+
+  const eliminar = async (e) => {
+    e.preventDefault();
+    if (!password) return;
+    setError("");
+    setEnviando(true);
+    try {
+      const { eliminado } = await api(`${ruta}/eliminar`, {
+        method: "POST",
+        body: { password },
+      });
+      onListo(mensajeEliminado(usuario, eliminado));
+    } catch (err) {
+      // Contraseña incorrecta u otro error: el panel sigue abierto.
+      setError(err.message);
+      setEnviando(false);
+    }
+  };
+
+  const cargando = !esAdmin && !resumen;
+  const n = (k) => (resumen ? resumen[k] : "…");
+
+  return (
+    <div
+      className="modal-fondo"
+      onKeyDown={(e) => e.key === "Escape" && !enviando && onCancelar()}
+    >
+      <form
+        className="simple modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="titulo-eliminar"
+        onSubmit={eliminar}
+        noValidate
+      >
+        <h2 id="titulo-eliminar" className="peligro">
+          Eliminar {etiquetaRol[usuario.tipo]?.toLowerCase() ?? usuario.tipo}
+        </h2>
+        <div className="peligro">
+          <p>
+            <strong>{usuario.nombre ?? "Administrador"}</strong> · RUT{" "}
+            {usuario.rut}
+          </p>
+          {usuario.tipo === "dueno" && (
+            <p>
+              Se eliminará su cuenta de usuario y{" "}
+              {resumen?.mascotas === 1 ? "su" : "sus"} {n("mascotas")}{" "}
+              {resumen?.mascotas === 1 ? "mascota" : "mascotas"} y todas sus
+              citas ({n("citas")}), antecedentes ({n("antecedentes")}) y
+              registros ({n("registros_preventivos")}).
+            </p>
+          )}
+          {usuario.tipo === "veterinario" && (
+            <p>
+              Se eliminará su cuenta de usuario y{" "}
+              {resumen?.citas === 1 ? "su" : "sus"} {n("citas")}{" "}
+              {resumen?.citas === 1 ? "cita" : "citas"}. Los antecedentes y
+              registros que escribió se conservan, sin autor.
+            </p>
+          )}
+          {esAdmin && <p>Se eliminará su cuenta de administrador.</p>}
+          <p>
+            <strong>Esta acción es IRREVERSIBLE y no se puede deshacer.</strong>
+          </p>
+        </div>
+        <label>
+          Ingresa tu contraseña para confirmar
+          <input
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            autoFocus
+          />
+        </label>
+        {error && (
+          <p className="msg error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="modal-botones">
+          <button type="button" onClick={onCancelar} disabled={enviando}>
+            Cancelar
+          </button>
+          <button
+            className="boton-peligro"
+            type="submit"
+            disabled={!password || enviando || cargando}
+          >
+            {enviando ? "Eliminando…" : "Eliminar definitivamente"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------
 // Alta de veterinario (con su cuenta)
 // ---------------------------------------------------------------------
 const veterinarioVacio = { nombre: "", especialidad: "", rut: "", password: "" };
@@ -361,6 +501,9 @@ export default function Administracion({ onSalir }) {
   // null | { id, campo: "rut" | "password" }
   const [editando, setEditando] = useState(null);
   const [alta, setAlta] = useState("veterinario");
+  // Usuario cuya eliminación se está confirmando (o null).
+  const [eliminando, setEliminando] = useState(null);
+  const yo = leerSesion()?.id;
 
   const cargar = () =>
     api("/api/usuarios")
@@ -442,6 +585,18 @@ export default function Administracion({ onSalir }) {
                       >
                         Nueva contraseña
                       </button>
+                      {u.id !== yo && (
+                        <button
+                          className="link"
+                          onClick={() => {
+                            setOk("");
+                            setEditando(null);
+                            setEliminando(u);
+                          }}
+                        >
+                          Eliminar
+                        </button>
+                      )}
                     </>
                   )}
                 </td>
@@ -476,6 +631,17 @@ export default function Administracion({ onSalir }) {
         )}
         {alta === "admin" && <FormAdmin onGuardado={listo} />}
       </aside>
+
+      {eliminando && (
+        <ConfirmarEliminacion
+          usuario={eliminando}
+          onListo={(mensaje) => {
+            setEliminando(null);
+            listo(mensaje);
+          }}
+          onCancelar={() => setEliminando(null)}
+        />
+      )}
     </main>
   );
 }
