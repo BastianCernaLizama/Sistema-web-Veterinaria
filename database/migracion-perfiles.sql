@@ -514,4 +514,367 @@ BEGIN
 END;
 $$;
 
+-- =====================================================================
+-- ETAPA 3 · FILTRO POR PERFIL EN LAS LECTURAS
+-- =====================================================================
+-- sp_crud_duenos, sp_crud_mascotas, sp_crud_citas y sp_crud_avisos
+-- reciben p_filtro_dueno_id (y los tres primeros p_filtro_veterinario_id)
+-- antes del refcursor. Cambia la firma: se borra la antigua.
+
+DROP PROCEDURE IF EXISTS sp_crud_duenos(CHAR, INTEGER, TEXT, TEXT, TEXT, BOOLEAN, TEXT, REFCURSOR);
+DROP PROCEDURE IF EXISTS sp_crud_mascotas(CHAR, INTEGER, INTEGER, TEXT, TEXT, TEXT, DATE, TEXT, REFCURSOR);
+DROP PROCEDURE IF EXISTS sp_crud_citas(CHAR, INTEGER, INTEGER, INTEGER, TIMESTAMPTZ, INTEGER, TEXT, TEXT, REFCURSOR);
+DROP PROCEDURE IF EXISTS sp_crud_avisos(CHAR, INTEGER, TEXT, INTEGER, DATE, REFCURSOR);
+
+CREATE OR REPLACE PROCEDURE sp_crud_duenos(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_telefono TEXT,
+    IN p_correo TEXT,
+    IN p_acepta_avisos BOOLEAN,
+    IN p_busqueda TEXT,
+    IN p_filtro_dueno_id INTEGER,
+    IN p_filtro_veterinario_id INTEGER,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    -- Texto a buscar (opcional), en minúsculas. NULL = sin filtro.
+    v_busqueda TEXT := lower(NULLIF(btrim(p_busqueda), ''));
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO duenos (nombre, telefono, correo, acepta_avisos)
+            VALUES (p_nombre, p_telefono, p_correo,
+                    COALESCE(p_acepta_avisos, false))
+            RETURNING id INTO p_id;
+
+        -- Busca sin distinguir mayúsculas en el nombre, correo o
+        -- teléfono del dueño, o en el nombre de alguna de sus mascotas.
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT d.*
+                FROM duenos d
+                WHERE (p_id IS NULL OR d.id = p_id)
+                  AND (p_filtro_dueno_id IS NULL OR d.id = p_filtro_dueno_id)
+                  AND (p_filtro_veterinario_id IS NULL
+                       OR EXISTS (
+                           SELECT 1
+                           FROM mascotas m
+                           JOIN citas c
+                               ON c.mascota_id = m.id
+                           WHERE m.dueno_id = d.id
+                             AND c.veterinario_id = p_filtro_veterinario_id
+                       ))
+                  AND (v_busqueda IS NULL
+                       OR strpos(lower(d.nombre), v_busqueda) > 0
+                       OR strpos(lower(COALESCE(d.correo, '')), v_busqueda) > 0
+                       OR strpos(lower(COALESCE(d.telefono, '')), v_busqueda) > 0
+                       OR EXISTS (
+                           SELECT 1
+                           FROM mascotas m
+                           WHERE m.dueno_id = d.id
+                             AND strpos(lower(m.nombre), v_busqueda) > 0
+                       ))
+                ORDER BY d.nombre;
+
+        WHEN 'U' THEN
+            UPDATE duenos
+            SET nombre = p_nombre,
+                telefono = p_telefono,
+                correo = p_correo,
+                acepta_avisos = COALESCE(p_acepta_avisos, acepta_avisos)
+            WHERE id = p_id;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Dueño no encontrado.'
+                    USING ERRCODE = 'no_data_found';
+            END IF;
+
+        WHEN 'D' THEN
+            DELETE FROM duenos
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE sp_crud_mascotas(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_dueno_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_especie TEXT,
+    IN p_raza TEXT,
+    IN p_fecha_nacimiento DATE,
+    IN p_busqueda TEXT,
+    IN p_filtro_dueno_id INTEGER,
+    IN p_filtro_veterinario_id INTEGER,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    -- Texto a buscar (opcional), en minúsculas. NULL = sin filtro.
+    v_busqueda TEXT := lower(NULLIF(btrim(p_busqueda), ''));
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO mascotas (
+                dueno_id,
+                nombre,
+                especie,
+                raza,
+                fecha_nacimiento
+            )
+            VALUES (
+                p_dueno_id,
+                p_nombre,
+                p_especie,
+                p_raza,
+                p_fecha_nacimiento
+            )
+            RETURNING id INTO p_id;
+
+        -- Busca sin distinguir mayúsculas en el nombre de la mascota o en
+        -- el nombre, correo o teléfono de su dueño.
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT m.*, d.nombre AS dueno
+                FROM mascotas m
+                JOIN duenos d
+                    ON d.id = m.dueno_id
+                WHERE (p_id IS NULL OR m.id = p_id)
+                  AND (p_filtro_dueno_id IS NULL OR m.dueno_id = p_filtro_dueno_id)
+                  AND (p_filtro_veterinario_id IS NULL
+                       OR EXISTS (
+                           SELECT 1
+                           FROM citas c
+                           WHERE c.mascota_id = m.id
+                             AND c.veterinario_id = p_filtro_veterinario_id
+                       ))
+                  AND (v_busqueda IS NULL
+                       OR strpos(lower(m.nombre), v_busqueda) > 0
+                       OR strpos(lower(d.nombre), v_busqueda) > 0
+                       OR strpos(lower(COALESCE(d.correo, '')), v_busqueda) > 0
+                       OR strpos(lower(COALESCE(d.telefono, '')), v_busqueda) > 0)
+                ORDER BY m.nombre;
+
+        WHEN 'U' THEN
+            UPDATE mascotas
+            SET dueno_id = p_dueno_id,
+                nombre = p_nombre,
+                especie = p_especie,
+                raza = p_raza,
+                fecha_nacimiento = p_fecha_nacimiento
+            WHERE id = p_id;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Mascota no encontrada.'
+                    USING ERRCODE = 'no_data_found';
+            END IF;
+
+        WHEN 'D' THEN
+            DELETE FROM mascotas
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE sp_crud_citas(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_mascota_id INTEGER,
+    IN p_veterinario_id INTEGER,
+    IN p_fecha_hora TIMESTAMPTZ,
+    IN p_duracion_minutos INTEGER,
+    IN p_motivo TEXT,
+    IN p_estado TEXT,
+    IN p_filtro_dueno_id INTEGER,
+    IN p_filtro_veterinario_id INTEGER,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO citas (
+                mascota_id,
+                veterinario_id,
+                fecha_hora,
+                duracion_minutos,
+                motivo,
+                estado
+            )
+            VALUES (
+                p_mascota_id,
+                p_veterinario_id,
+                p_fecha_hora,
+                p_duracion_minutos,
+                p_motivo,
+                COALESCE(p_estado, 'programada')
+            )
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT
+                    c.*,
+                    v.nombre AS veterinario,
+                    m.nombre AS mascota,
+                    m.especie,
+                    d.nombre AS dueno,
+                    d.telefono
+                FROM citas c
+                JOIN veterinarios v
+                    ON v.id = c.veterinario_id
+                JOIN mascotas m
+                    ON m.id = c.mascota_id
+                JOIN duenos d
+                    ON d.id = m.dueno_id
+                WHERE (p_id IS NULL OR c.id = p_id)
+                  AND (p_filtro_dueno_id IS NULL OR m.dueno_id = p_filtro_dueno_id)
+                  AND (p_filtro_veterinario_id IS NULL
+                       OR c.veterinario_id = p_filtro_veterinario_id)
+                ORDER BY c.fecha_hora;
+
+        WHEN 'U' THEN
+            UPDATE citas
+            SET mascota_id = p_mascota_id,
+                veterinario_id = p_veterinario_id,
+                fecha_hora = p_fecha_hora,
+                duracion_minutos = p_duracion_minutos,
+                motivo = p_motivo,
+                estado = p_estado
+            WHERE id = p_id;
+
+        WHEN 'D' THEN
+            DELETE FROM citas
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE sp_crud_avisos(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_resultado_gestion TEXT,
+    IN p_responsable_id INTEGER,
+    IN p_fecha_revision DATE,
+    IN p_filtro_dueno_id INTEGER,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_estado TEXT;
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT a.id,
+                       a.registro_id,
+                       a.estado,
+                       a.resultado,
+                       a.fecha_revision,
+                       a.gestionado_en,
+                       a.creado_en,
+                       a.responsable_id,
+                       u.rut AS responsable_rut,
+                       r.tipo,
+                       r.proxima_fecha,
+                       m.id AS mascota_id,
+                       m.nombre AS mascota,
+                       d.id AS dueno_id,
+                       d.nombre AS dueno,
+                       d.telefono,
+                       d.correo
+                FROM avisos a
+                JOIN registros_preventivos r
+                    ON r.id = a.registro_id
+                JOIN mascotas m
+                    ON m.id = r.mascota_id
+                JOIN duenos d
+                    ON d.id = m.dueno_id
+                LEFT JOIN usuarios u
+                    ON u.id = a.responsable_id
+                WHERE (p_id IS NULL OR a.id = p_id)
+                  AND (p_filtro_dueno_id IS NULL OR d.id = p_filtro_dueno_id)
+                ORDER BY (a.estado = 'pendiente') DESC,
+                         r.proxima_fecha,
+                         a.id;
+
+        WHEN 'U' THEN
+            SELECT estado
+            INTO v_estado
+            FROM avisos
+            WHERE id = p_id
+            FOR UPDATE;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Aviso no encontrado.'
+                    USING ERRCODE = 'no_data_found';
+            END IF;
+
+            IF v_estado <> 'pendiente' THEN
+                RAISE EXCEPTION 'Este aviso ya fue gestionado.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF p_resultado_gestion IS NULL
+               OR p_resultado_gestion NOT IN ('confirmado',
+                                              'sin_respuesta',
+                                              'rechazado') THEN
+                RAISE EXCEPTION 'El resultado del aviso no es válido.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF p_resultado_gestion = 'sin_respuesta'
+               AND (p_fecha_revision IS NULL
+                    OR p_fecha_revision
+                       <= (now() AT TIME ZONE 'America/Santiago')::date) THEN
+                RAISE EXCEPTION 'La fecha de revisión debe ser futura.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            UPDATE avisos
+            SET resultado = p_resultado_gestion,
+                estado = CASE p_resultado_gestion
+                             WHEN 'confirmado' THEN 'gestionado'
+                             WHEN 'sin_respuesta' THEN 'pendiente'
+                             WHEN 'rechazado' THEN 'cerrado'
+                         END,
+                fecha_revision = CASE
+                                     WHEN p_resultado_gestion = 'sin_respuesta'
+                                     THEN p_fecha_revision
+                                 END,
+                responsable_id = p_responsable_id,
+                gestionado_en = now()
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
 COMMIT;

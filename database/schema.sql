@@ -159,6 +159,19 @@ CREATE INDEX citas_estado_fecha_idx
 
 
 -- =========================================================
+-- FILTRO POR PERFIL EN LAS LECTURAS (operación R)
+-- =========================================================
+-- sp_crud_duenos, sp_crud_mascotas, sp_crud_citas y sp_crud_avisos
+-- reciben p_filtro_dueno_id y/o p_filtro_veterinario_id. La API los
+-- toma SIEMPRE de la cuenta de la sesión, nunca de lo que mande el
+-- cliente. NULL = sin filtro (admin).
+--   dueño        solo lo suyo: sus datos, sus mascotas, las citas y los
+--                avisos de sus mascotas.
+--   veterinario  sus citas; sus pacientes (mascotas con al menos una
+--                cita con él, de cualquier fecha o estado) y los dueños
+--                de esos pacientes.
+
+-- =========================================================
 -- PROCEDIMIENTO CRUD: DUEÑOS
 -- =========================================================
 
@@ -170,6 +183,8 @@ CREATE PROCEDURE sp_crud_duenos(
     IN p_correo TEXT,
     IN p_acepta_avisos BOOLEAN,
     IN p_busqueda TEXT,
+    IN p_filtro_dueno_id INTEGER,
+    IN p_filtro_veterinario_id INTEGER,
     INOUT p_resultado REFCURSOR
 )
 LANGUAGE plpgsql
@@ -193,6 +208,16 @@ BEGIN
                 SELECT d.*
                 FROM duenos d
                 WHERE (p_id IS NULL OR d.id = p_id)
+                  AND (p_filtro_dueno_id IS NULL OR d.id = p_filtro_dueno_id)
+                  AND (p_filtro_veterinario_id IS NULL
+                       OR EXISTS (
+                           SELECT 1
+                           FROM mascotas m
+                           JOIN citas c
+                               ON c.mascota_id = m.id
+                           WHERE m.dueno_id = d.id
+                             AND c.veterinario_id = p_filtro_veterinario_id
+                       ))
                   AND (v_busqueda IS NULL
                        OR strpos(lower(d.nombre), v_busqueda) > 0
                        OR strpos(lower(COALESCE(d.correo, '')), v_busqueda) > 0
@@ -289,6 +314,8 @@ CREATE PROCEDURE sp_crud_mascotas(
     IN p_raza TEXT,
     IN p_fecha_nacimiento DATE,
     IN p_busqueda TEXT,
+    IN p_filtro_dueno_id INTEGER,
+    IN p_filtro_veterinario_id INTEGER,
     INOUT p_resultado REFCURSOR
 )
 LANGUAGE plpgsql
@@ -325,6 +352,14 @@ BEGIN
                 JOIN duenos d
                     ON d.id = m.dueno_id
                 WHERE (p_id IS NULL OR m.id = p_id)
+                  AND (p_filtro_dueno_id IS NULL OR m.dueno_id = p_filtro_dueno_id)
+                  AND (p_filtro_veterinario_id IS NULL
+                       OR EXISTS (
+                           SELECT 1
+                           FROM citas c
+                           WHERE c.mascota_id = m.id
+                             AND c.veterinario_id = p_filtro_veterinario_id
+                       ))
                   AND (v_busqueda IS NULL
                        OR strpos(lower(m.nombre), v_busqueda) > 0
                        OR strpos(lower(d.nombre), v_busqueda) > 0
@@ -371,6 +406,8 @@ CREATE PROCEDURE sp_crud_citas(
     IN p_duracion_minutos INTEGER,
     IN p_motivo TEXT,
     IN p_estado TEXT,
+    IN p_filtro_dueno_id INTEGER,
+    IN p_filtro_veterinario_id INTEGER,
     INOUT p_resultado REFCURSOR
 )
 LANGUAGE plpgsql
@@ -413,7 +450,10 @@ BEGIN
                     ON m.id = c.mascota_id
                 JOIN duenos d
                     ON d.id = m.dueno_id
-                WHERE p_id IS NULL OR c.id = p_id
+                WHERE (p_id IS NULL OR c.id = p_id)
+                  AND (p_filtro_dueno_id IS NULL OR m.dueno_id = p_filtro_dueno_id)
+                  AND (p_filtro_veterinario_id IS NULL
+                       OR c.veterinario_id = p_filtro_veterinario_id)
                 ORDER BY c.fecha_hora;
 
         WHEN 'U' THEN
@@ -1040,6 +1080,7 @@ CREATE PROCEDURE sp_crud_avisos(
     IN p_resultado_gestion TEXT,
     IN p_responsable_id INTEGER,
     IN p_fecha_revision DATE,
+    IN p_filtro_dueno_id INTEGER,
     INOUT p_resultado REFCURSOR
 )
 LANGUAGE plpgsql
@@ -1077,7 +1118,8 @@ BEGIN
                     ON d.id = m.dueno_id
                 LEFT JOIN usuarios u
                     ON u.id = a.responsable_id
-                WHERE p_id IS NULL OR a.id = p_id
+                WHERE (p_id IS NULL OR a.id = p_id)
+                  AND (p_filtro_dueno_id IS NULL OR d.id = p_filtro_dueno_id)
                 ORDER BY (a.estado = 'pendiente') DESC,
                          r.proxima_fecha,
                          a.id;

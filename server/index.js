@@ -39,7 +39,7 @@ const ADMIN = "admin";
 const VETERINARIO = "veterinario";
 const DUENO = "dueno";
 
-const TODOS = [ADMIN, VETERINARIO];
+const TODOS = [ADMIN, VETERINARIO, DUENO];
 
 // ---------------------------------------------------------
 // MANEJO DE ERRORES
@@ -107,6 +107,8 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "text",
       "boolean",
       "text",
+      "integer", // p_filtro_dueno_id
+      "integer", // p_filtro_veterinario_id
       "refcursor",
     ],
 
@@ -121,6 +123,8 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "text",
       "date",
       "text",
+      "integer", // p_filtro_dueno_id
+      "integer", // p_filtro_veterinario_id
       "refcursor",
     ],
 
@@ -133,6 +137,8 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "integer",
       "text",
       "text",
+      "integer", // p_filtro_dueno_id
+      "integer", // p_filtro_veterinario_id
       "refcursor",
     ],
 
@@ -192,6 +198,7 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "text",
       "integer",
       "date",
+      "integer", // p_filtro_dueno_id
       "refcursor",
     ],
   };
@@ -306,11 +313,56 @@ app.use(
         .json({ error: "Tu sesión expiró. Inicia sesión de nuevo." });
     }
 
+    // La base ya exige este vínculo (usuarios_vinculo_check); se vuelve a
+    // comprobar porque sin él el filtro por perfil quedaría vacío.
+    const vinculoOk =
+      usuario.tipo === ADMIN ||
+      (usuario.tipo === DUENO && usuario.dueno_id) ||
+      (usuario.tipo === VETERINARIO && usuario.veterinario_id);
+
+    if (!vinculoOk) {
+      return res
+        .status(403)
+        .json({ error: "Tu perfil no tiene acceso a esta aplicación." });
+    }
+
     req.usuario = usuario;
     req.tokenHash = tokenHash;
     next();
   }),
 );
+
+// Filtro por perfil para las lecturas: [p_filtro_dueno_id,
+// p_filtro_veterinario_id]. Sale SIEMPRE de la cuenta de la sesión,
+// nunca de lo que mande el cliente. [null, null] = todo (admin).
+function alcance(usuario) {
+  switch (usuario.tipo) {
+    case ADMIN:
+      return [null, null];
+    case DUENO:
+      return [usuario.dueno_id, null];
+    case VETERINARIO:
+      return [null, usuario.veterinario_id];
+    default:
+      // Nunca debería ocurrir (la sesión ya validó el perfil). Ante la
+      // duda, un filtro que no coincide con nada.
+      return [0, 0];
+  }
+}
+
+// Mascota visible para el usuario de la sesión, o null si no existe o
+// no es suya (la ruta responde 404 en ambos casos).
+async function mascotaVisible(usuario, id) {
+  const rows = await ejecutarProcedimiento(
+    "sp_crud_mascotas",
+    ["R", id, null, null, null, null, null, null, ...alcance(usuario), CURSOR],
+    true,
+  );
+  return rows[0] ?? null;
+}
+
+const mascotaNoEncontrada = (res) =>
+  res.status(404).json({ error: "Mascota no encontrada." });
 
 // Deja pasar solo a los roles indicados (403 para el resto).
 const permitir =
@@ -512,14 +564,25 @@ function leerDueno(body) {
 }
 
 // GET /api/duenos?q=texto busca por nombre, correo o teléfono del dueño
-// o por el nombre de sus mascotas.
+// o por el nombre de sus mascotas. Admin: todos. Veterinario: los dueños
+// de sus pacientes. Dueño: solo él mismo.
 app.get(
   "/api/duenos",
   permitir(...TODOS),
   h(async (req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_duenos",
-      ["R", null, null, null, null, null, texto(req.query.q) || null, CURSOR],
+      [
+        "R",
+        null,
+        null,
+        null,
+        null,
+        null,
+        texto(req.query.q) || null,
+        ...alcance(req.usuario),
+        CURSOR,
+      ],
       true,
     );
 
@@ -586,6 +649,8 @@ app.put(
       datos.acepta_avisos,
       null,
       null,
+      null,
+      null,
     ]);
 
     res.json({ id, ...datos });
@@ -622,7 +687,8 @@ function leerMascota(body) {
 }
 
 // GET /api/mascotas?q=texto busca por nombre de la mascota o por nombre,
-// correo o teléfono del dueño.
+// correo o teléfono del dueño. Admin: todas. Veterinario: sus pacientes
+// (mascotas con al menos una cita con él). Dueño: las suyas.
 app.get(
   "/api/mascotas",
   permitir(...TODOS),
@@ -638,6 +704,7 @@ app.get(
         null,
         null,
         texto(req.query.q) || null,
+        ...alcance(req.usuario),
         CURSOR,
       ],
       true,
@@ -665,6 +732,8 @@ app.post(
       datos.especie,
       datos.raza,
       datos.fecha_nacimiento,
+      null,
+      null,
       null,
       null,
     ]);
@@ -696,6 +765,8 @@ app.put(
       datos.fecha_nacimiento,
       null,
       null,
+      null,
+      null,
     ]);
 
     res.json({ id, ...datos });
@@ -706,13 +777,19 @@ app.put(
 // ANTECEDENTES (datos clínicos)
 // ---------------------------------------------------------
 
-// Lectura: veterinario y admin. Más reciente primero, con RUT del autor.
+// Lectura: todos los perfiles, solo de mascotas visibles para el usuario
+// (404 si no). Más reciente primero, con RUT del autor (al dueño no se
+// le muestra el RUT del personal).
 app.get(
   "/api/mascotas/:id/antecedentes",
-  permitir(VETERINARIO, ADMIN),
+  permitir(...TODOS),
   h(async (req, res) => {
     const id = idDeRuta(req);
     if (!id) return idNoValido(res);
+
+    if (!(await mascotaVisible(req.usuario, id))) {
+      return mascotaNoEncontrada(res);
+    }
 
     const rows = await ejecutarProcedimiento(
       "sp_crud_antecedentes",
@@ -720,17 +797,26 @@ app.get(
       true,
     );
 
-    res.json(rows);
+    res.json(
+      req.usuario.tipo === DUENO
+        ? rows.map(({ autor_id, autor_rut, ...resto }) => resto)
+        : rows,
+    );
   }),
 );
 
-// Escritura: solo el veterinario. El autor sale de la sesión.
+// Escritura: solo el veterinario y solo en sus pacientes (404 si no).
+// El autor sale de la sesión.
 app.post(
   "/api/mascotas/:id/antecedentes",
   permitir(VETERINARIO),
   h(async (req, res) => {
     const id = idDeRuta(req);
     if (!id) return idNoValido(res);
+
+    if (!(await mascotaVisible(req.usuario, id))) {
+      return mascotaNoEncontrada(res);
+    }
 
     const nota = texto(req.body.nota);
 
@@ -763,13 +849,17 @@ app.post(
 
 const TIPOS_PREVENTIVOS = ["vacuna", "desparasitacion"];
 
-// Lectura: veterinario y admin.
+// Lectura: todos los perfiles, solo de mascotas visibles (404 si no).
 app.get(
   "/api/mascotas/:id/preventivos",
-  permitir(VETERINARIO, ADMIN),
+  permitir(...TODOS),
   h(async (req, res) => {
     const id = idDeRuta(req);
     if (!id) return idNoValido(res);
+
+    if (!(await mascotaVisible(req.usuario, id))) {
+      return mascotaNoEncontrada(res);
+    }
 
     const rows = await ejecutarProcedimiento(
       "sp_crud_registros_preventivos",
@@ -777,17 +867,26 @@ app.get(
       true,
     );
 
-    res.json(rows);
+    res.json(
+      req.usuario.tipo === DUENO
+        ? rows.map(({ profesional_id, profesional_rut, ...resto }) => resto)
+        : rows,
+    );
   }),
 );
 
-// Escritura: solo el veterinario. El profesional sale de la sesión.
+// Escritura: solo el veterinario y solo en sus pacientes (404 si no).
+// El profesional sale de la sesión.
 app.post(
   "/api/mascotas/:id/preventivos",
   permitir(VETERINARIO),
   h(async (req, res) => {
     const id = idDeRuta(req);
     if (!id) return idNoValido(res);
+
+    if (!(await mascotaVisible(req.usuario, id))) {
+      return mascotaNoEncontrada(res);
+    }
 
     const { tipo, fecha, proxima_fecha } = req.body;
 
@@ -845,17 +944,40 @@ async function generarAvisos() {
   return resultado.p_creados;
 }
 
+// Admin: todos. Dueño: los de sus mascotas, con estado, fecha y
+// resultado, sin el responsable de la gestión.
+const CAMPOS_AVISO_DUENO = [
+  "id",
+  "mascota_id",
+  "mascota",
+  "tipo",
+  "proxima_fecha",
+  "estado",
+  "resultado",
+  "fecha_revision",
+  "gestionado_en",
+  "creado_en",
+];
+
 app.get(
   "/api/avisos",
-  permitir(ADMIN),
-  h(async (_req, res) => {
+  permitir(ADMIN, DUENO),
+  h(async (req, res) => {
+    const [filtroDueno] = alcance(req.usuario);
+
     const rows = await ejecutarProcedimiento(
       "sp_crud_avisos",
-      ["R", null, null, null, null, CURSOR],
+      ["R", null, null, null, null, filtroDueno, CURSOR],
       true,
     );
 
-    res.json(rows);
+    res.json(
+      req.usuario.tipo === DUENO
+        ? rows.map((a) =>
+            Object.fromEntries(CAMPOS_AVISO_DUENO.map((k) => [k, a[k]])),
+          )
+        : rows,
+    );
   }),
 );
 
@@ -899,11 +1021,12 @@ app.patch(
       req.usuario.id,
       resultado === "sin_respuesta" ? fecha_revision : null,
       null,
+      null,
     ]);
 
     const [aviso] = await ejecutarProcedimiento(
       "sp_crud_avisos",
-      ["R", id, null, null, null, CURSOR],
+      ["R", id, null, null, null, null, CURSOR],
       true,
     );
 
@@ -915,30 +1038,43 @@ app.patch(
 // CITAS
 // ---------------------------------------------------------
 
+// Admin: todas. Veterinario: las suyas. Dueño: las de sus mascotas.
+// ?desde=ISO deja solo las citas desde ese instante (la Agenda envía el
+// inicio del día, para incluir las de hoy que ya comenzaron y poder
+// marcar la asistencia). Sin "desde" se devuelven todas, pasadas y
+// futuras.
 app.get(
   "/api/citas",
   permitir(...TODOS),
   h(async (req, res) => {
-    const rows = await ejecutarProcedimiento(
-      "sp_crud_citas",
-      ["R", null, null, null, null, null, null, null, CURSOR],
-      true,
-    );
+    const desde = req.query.desde ? new Date(req.query.desde) : null;
 
-    // React envía el inicio del día mediante el parámetro "desde".
-    // Se incluyen las citas de hoy y las futuras, incluso si ya
-    // comenzaron, para poder marcar la asistencia.
-    const desde = req.query.desde ? new Date(req.query.desde) : new Date();
-
-    if (Number.isNaN(desde.getTime())) {
+    if (desde && Number.isNaN(desde.getTime())) {
       return res.status(400).json({
         error: "La fecha de consulta no es válida.",
       });
     }
 
-    const filtradas = rows.filter((cita) => new Date(cita.fecha_hora) >= desde);
+    const rows = await ejecutarProcedimiento(
+      "sp_crud_citas",
+      [
+        "R",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        ...alcance(req.usuario),
+        CURSOR,
+      ],
+      true,
+    );
 
-    res.json(filtradas);
+    res.json(
+      desde ? rows.filter((cita) => new Date(cita.fecha_hora) >= desde) : rows,
+    );
   }),
 );
 
@@ -971,6 +1107,8 @@ app.post(
       motivo.trim(),
       "programada",
       null,
+      null,
+      null,
     ]);
 
     res.status(201).json({
@@ -998,7 +1136,7 @@ app.patch(
     // Primero obtenemos los datos actuales de la cita.
     const citas = await ejecutarProcedimiento(
       "sp_crud_citas",
-      ["R", id, null, null, null, null, null, null, CURSOR],
+      ["R", id, null, null, null, null, null, null, null, null, CURSOR],
       true,
     );
 
@@ -1020,6 +1158,8 @@ app.patch(
       cita.duracion_minutos,
       cita.motivo,
       "cancelada",
+      null,
+      null,
       null,
     ]);
 
@@ -1049,7 +1189,7 @@ app.patch(
     // Recuperamos la cita actual.
     const citas = await ejecutarProcedimiento(
       "sp_crud_citas",
-      ["R", id, null, null, null, null, null, null, CURSOR],
+      ["R", id, null, null, null, null, null, null, null, null, CURSOR],
       true,
     );
 
@@ -1071,6 +1211,8 @@ app.patch(
       cita.duracion_minutos,
       cita.motivo,
       estado,
+      null,
+      null,
       null,
     ]);
 
