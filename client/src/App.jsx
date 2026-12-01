@@ -13,17 +13,17 @@ const PESTANAS = [
   {
     id: "agenda",
     titulo: "Agenda",
-    roles: ["admin", "recepcion", "veterinario"],
-    vista: (u) => <Agenda puedeEditar={u.tipo !== "veterinario"} />,
+    roles: ["admin", "veterinario"],
+    vista: (u) => <Agenda puedeEditar={u.tipo === "admin"} />,
   },
   {
     id: "pacientes",
     titulo: "Pacientes",
-    roles: ["admin", "recepcion", "veterinario"],
+    roles: ["admin", "veterinario"],
     vista: (u) => (
       <Pacientes
-        puedeEditar={u.tipo !== "veterinario"}
-        puedeVerFicha={u.tipo !== "recepcion"}
+        puedeEditar={u.tipo === "admin"}
+        puedeVerFicha
         puedeEscribirFicha={u.tipo === "veterinario"}
       />
     ),
@@ -31,7 +31,7 @@ const PESTANAS = [
   {
     id: "vencimientos",
     titulo: "Vencimientos",
-    roles: ["admin", "recepcion"],
+    roles: ["admin"],
     vista: () => <Vencimientos />,
   },
   {

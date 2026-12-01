@@ -8,28 +8,25 @@ import {
   especies,
   etiquetaEstado,
   inicioDeHoy,
-  limpiarTelefono,
   minLocal,
   rangoHoras,
-  validarDueno,
-  validarVeterinario,
 } from "./util.js";
 
 const formVacio = {
   duenoId: "",
-  dueno: { nombre: "", telefono: "", correo: "", acepta_avisos: false },
   mascotaId: "",
   mascota: { nombre: "", especie: "Perro", raza: "", fecha_nacimiento: "" },
   veterinario_id: "",
-  veterinario: { nombre: "", especialidad: "" },
   fecha_hora: "",
   duracion_minutos: 30,
   motivo: "",
 };
 
 // ---------------------------------------------------------------------
-// Agenda. Con puedeEditar (admin y recepción) se agendan, cancelan y
-// marcan citas; sin él (veterinario) es solo lectura.
+// Agenda. Con puedeEditar (admin) se agendan, cancelan y marcan citas;
+// sin él (veterinario) es solo lectura y la API devuelve solo sus citas.
+// Los dueños y veterinarios nuevos se crean en Pacientes y en
+// Administración (requieren RUT y cuenta); aquí solo se elige uno.
 // ---------------------------------------------------------------------
 export default function Agenda({ puedeEditar }) {
   const [citas, setCitas] = useState([]);
@@ -37,7 +34,6 @@ export default function Agenda({ puedeEditar }) {
   const [duenos, setDuenos] = useState([]);
   const [mascotas, setMascotas] = useState([]);
   const [form, setForm] = useState(formVacio);
-  const [errores, setErrores] = useState({});
   const [error, setError] = useState("");
   const [errorCarga, setErrorCarga] = useState("");
   const [ok, setOk] = useState("");
@@ -82,23 +78,8 @@ export default function Agenda({ puedeEditar }) {
 
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
-  const setDueno = (k) => (e) => {
-    const valor = e.target.value;
-    setForm((f) => ({ ...f, dueno: { ...f.dueno, [k]: valor } }));
-    setErrores((er) => ({ ...er, [k]: undefined }));
-  };
-
   const setMascota = (k) => (e) =>
     setForm((f) => ({ ...f, mascota: { ...f.mascota, [k]: e.target.value } }));
-
-  const setVeterinario = (k) => (e) => {
-    const valor = e.target.value;
-    setForm((f) => ({
-      ...f,
-      veterinario: { ...f.veterinario, [k]: valor },
-    }));
-    setErrores((er) => ({ ...er, [k]: undefined }));
-  };
 
   const cambiarDueno = (e) =>
     setForm((f) => ({ ...f, duenoId: e.target.value, mascotaId: "" }));
@@ -107,42 +88,14 @@ export default function Agenda({ puedeEditar }) {
     e.preventDefault();
     setError("");
     setOk("");
-
-    const erroresNuevos = {
-      ...(form.duenoId === NUEVO ? validarDueno(form.dueno) : {}),
-      ...(form.veterinario_id === NUEVO
-        ? validarVeterinario(form.veterinario)
-        : {}),
-    };
-    if (Object.keys(erroresNuevos).length > 0) {
-      setErrores(erroresNuevos);
-      return;
-    }
-    setErrores({});
     setEnviando(true);
 
-    let duenoId = form.duenoId;
+    const duenoId = form.duenoId;
     let mascotaId = form.mascotaId;
-    let vetId = form.veterinario_id;
+    const vetId = form.veterinario_id;
 
     try {
-      // 1. Dueño nuevo.
-      if (duenoId === NUEVO) {
-        const d = form.dueno;
-        const creado = await api("/api/duenos", {
-          method: "POST",
-          body: {
-            nombre: d.nombre.trim(),
-            telefono: d.telefono.trim() ? limpiarTelefono(d.telefono) : null,
-            correo: d.correo.trim() || null,
-            acepta_avisos: d.acepta_avisos,
-          },
-        });
-        duenoId = String(creado.id);
-        setForm((f) => ({ ...f, duenoId }));
-      }
-
-      // 2. Mascota nueva.
+      // 1. Mascota nueva.
       let nombreMascota = "";
       if (mascotaId === NUEVO) {
         const m = form.mascota;
@@ -165,21 +118,7 @@ export default function Agenda({ puedeEditar }) {
           "";
       }
 
-      // 3. Veterinario nuevo.
-      if (vetId === NUEVO) {
-        const v = form.veterinario;
-        const creado = await api("/api/veterinarios", {
-          method: "POST",
-          body: {
-            nombre: v.nombre.trim(),
-            especialidad: v.especialidad.trim(),
-          },
-        });
-        vetId = String(creado.id);
-        setForm((f) => ({ ...f, veterinario_id: vetId }));
-      }
-
-      // 4. La cita.
+      // 2. La cita.
       await api("/api/citas", {
         method: "POST",
         body: {
@@ -233,9 +172,7 @@ export default function Agenda({ puedeEditar }) {
     return acc;
   }, {});
 
-  const nuevoDueno = form.duenoId === NUEVO;
   const nuevaMascota = form.mascotaId === NUEVO;
-  const nuevoVeterinario = form.veterinario_id === NUEVO;
 
   return (
     <main>
@@ -317,71 +254,8 @@ export default function Agenda({ puedeEditar }) {
                     {d.nombre}
                   </option>
                 ))}
-                <option value={NUEVO}>+ Nuevo dueño</option>
               </select>
             </label>
-
-            {nuevoDueno && (
-              <fieldset>
-                <legend>Datos del nuevo dueño</legend>
-                <label>
-                  Nombre
-                  <input
-                    required
-                    value={form.dueno.nombre}
-                    onChange={setDueno("nombre")}
-                  />
-                </label>
-                <label>
-                  Teléfono
-                  <input
-                    type="tel"
-                    placeholder="+56912345678 o 912345678"
-                    value={form.dueno.telefono}
-                    onChange={setDueno("telefono")}
-                    aria-invalid={Boolean(errores.telefono)}
-                    aria-describedby={
-                      errores.telefono ? "err-telefono" : undefined
-                    }
-                  />
-                  {errores.telefono && (
-                    <span id="err-telefono" className="campo-error">
-                      {errores.telefono}
-                    </span>
-                  )}
-                </label>
-                <label>
-                  Correo
-                  <input
-                    type="email"
-                    placeholder="nombre@dominio.cl"
-                    value={form.dueno.correo}
-                    onChange={setDueno("correo")}
-                    aria-invalid={Boolean(errores.correo)}
-                    aria-describedby={errores.correo ? "err-correo" : undefined}
-                  />
-                  {errores.correo && (
-                    <span id="err-correo" className="campo-error">
-                      {errores.correo}
-                    </span>
-                  )}
-                </label>
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={form.dueno.acepta_avisos}
-                    onChange={(e) => {
-                      const valor = e.target.checked;
-                      setForm((f) => ({
-                        ...f,
-                        dueno: { ...f.dueno, acepta_avisos: valor },
-                      }));
-                    }}
-                  />
-                  Autoriza recibir avisos
-                </label>
-              </fieldset>
-            )}
 
             {form.duenoId && (
               <label>
@@ -465,50 +339,8 @@ export default function Agenda({ puedeEditar }) {
                     {v.nombre} · {v.especialidad}
                   </option>
                 ))}
-                <option value={NUEVO}>+ Nuevo veterinario</option>
               </select>
             </label>
-
-            {nuevoVeterinario && (
-              <fieldset>
-                <legend>Datos del nuevo veterinario</legend>
-                <label>
-                  Nombre
-                  <input
-                    required
-                    value={form.veterinario.nombre}
-                    onChange={setVeterinario("nombre")}
-                    aria-invalid={Boolean(errores.nombre)}
-                    aria-describedby={
-                      errores.nombre ? "err-vet-nombre" : undefined
-                    }
-                  />
-                  {errores.nombre && (
-                    <span id="err-vet-nombre" className="campo-error">
-                      {errores.nombre}
-                    </span>
-                  )}
-                </label>
-                <label>
-                  Especialidad
-                  <input
-                    required
-                    placeholder="Medicina general, cirugía, exóticos…"
-                    value={form.veterinario.especialidad}
-                    onChange={setVeterinario("especialidad")}
-                    aria-invalid={Boolean(errores.especialidad)}
-                    aria-describedby={
-                      errores.especialidad ? "err-vet-especialidad" : undefined
-                    }
-                  />
-                  {errores.especialidad && (
-                    <span id="err-vet-especialidad" className="campo-error">
-                      {errores.especialidad}
-                    </span>
-                  )}
-                </label>
-              </fieldset>
-            )}
 
             <label>
               Fecha y hora

@@ -15,11 +15,52 @@ export const etiquetaEstado = {
 };
 
 export const etiquetaRol = {
-  admin: "Administración",
-  recepcion: "Recepción",
+  admin: "Administrador",
   veterinario: "Veterinario",
-  cliente: "Cliente",
+  dueno: "Dueño",
 };
+
+// ---------------------------------------------------------------------
+// RUT
+// ---------------------------------------------------------------------
+// Sin puntos ni espacios, K en mayúscula y con guion antes del dígito
+// verificador ("12.345.678-k" -> "12345678-K").
+export function normalizarRut(valor) {
+  const limpio = valor.replace(/[.\s]/g, "").toUpperCase();
+  if (limpio.includes("-") || limpio.length < 2) return limpio;
+  return `${limpio.slice(0, -1)}-${limpio.slice(-1)}`;
+}
+
+// Dígito verificador (módulo 11) de la parte numérica del RUT.
+function digitoVerificador(numero) {
+  let suma = 0;
+  let factor = 2;
+  for (const d of String(numero).split("").reverse()) {
+    suma += Number(d) * factor;
+    factor = factor === 7 ? 2 : factor + 1;
+  }
+  const resto = 11 - (suma % 11);
+  return resto === 11 ? "0" : resto === 10 ? "K" : String(resto);
+}
+
+// Recibe el RUT ya normalizado.
+export function rutValido(rut) {
+  const partes = /^(\d{7,8})-([\dK])$/.exec(rut);
+  return Boolean(partes) && digitoVerificador(partes[1]) === partes[2];
+}
+
+export const ERROR_RUT =
+  "RUT no válido. Escríbelo con guion y dígito verificador, por ejemplo 12345678-5.";
+export const LARGO_MINIMO_PASSWORD = 8;
+export const ERROR_PASSWORD = `La contraseña debe tener al menos ${LARGO_MINIMO_PASSWORD} caracteres.`;
+
+// RUT y contraseña inicial de una cuenta nueva.
+export function validarCuenta({ rut, password }) {
+  const errores = {};
+  if (!rutValido(normalizarRut(rut))) errores.rut = ERROR_RUT;
+  if (password.length < LARGO_MINIMO_PASSWORD) errores.password = ERROR_PASSWORD;
+  return errores;
+}
 
 // ---------------------------------------------------------------------
 // Validación

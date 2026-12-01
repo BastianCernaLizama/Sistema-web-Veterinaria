@@ -83,7 +83,7 @@ function GestionAviso({ aviso, onGuardado }) {
 }
 
 // ---------------------------------------------------------------------
-// Vencimientos: avisos de vacunas y desparasitación (admin y recepción)
+// Vencimientos: avisos de vacunas y desparasitación (solo admin)
 // ---------------------------------------------------------------------
 export default function Vencimientos() {
   const [avisos, setAvisos] = useState([]);

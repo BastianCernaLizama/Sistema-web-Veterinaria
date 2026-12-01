@@ -1,9 +1,20 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
-import { especies, limpiarTelefono, validarDueno } from "./util.js";
+import {
+  especies,
+  limpiarTelefono,
+  normalizarRut,
+  validarCuenta,
+  validarDueno,
+} from "./util.js";
 import FichaMascota from "./FichaMascota.jsx";
 
-const duenoVacio = { nombre: "", telefono: "", correo: "", acepta_avisos: false };
+export const duenoVacio = {
+  nombre: "",
+  telefono: "",
+  correo: "",
+  acepta_avisos: false,
+};
 const mascotaVacia = {
   nombre: "",
   especie: "Perro",
@@ -12,14 +23,56 @@ const mascotaVacia = {
 };
 
 // ---------------------------------------------------------------------
-// Formulario de dueño (alta y edición)
+// RUT y contraseña inicial de una cuenta nueva (form: { rut, password })
 // ---------------------------------------------------------------------
-function FormDueno({ inicial, onGuardado, onCancelar }) {
+export function CamposCuenta({ form, errores, set }) {
+  return (
+    <fieldset>
+      <legend>Cuenta de acceso</legend>
+      <label>
+        RUT
+        <input
+          required
+          placeholder="12345678-5"
+          value={form.rut}
+          onChange={set("rut")}
+          aria-invalid={Boolean(errores.rut)}
+          autoComplete="off"
+        />
+        {errores.rut && <span className="campo-error">{errores.rut}</span>}
+      </label>
+      <label>
+        Contraseña inicial
+        <input
+          type="password"
+          required
+          minLength={8}
+          autoComplete="new-password"
+          value={form.password}
+          onChange={set("password")}
+          aria-invalid={Boolean(errores.password)}
+        />
+        {errores.password && (
+          <span className="campo-error">{errores.password}</span>
+        )}
+      </label>
+    </fieldset>
+  );
+}
+
+// ---------------------------------------------------------------------
+// Formulario de dueño. Alta (con su cuenta: RUT y contraseña inicial)
+// y edición de los datos de contacto.
+// ---------------------------------------------------------------------
+export function FormDueno({ inicial, onGuardado, onCancelar }) {
+  const esNuevo = !inicial.id;
   const [form, setForm] = useState({
     nombre: inicial.nombre ?? "",
     telefono: inicial.telefono ?? "",
     correo: inicial.correo ?? "",
     acepta_avisos: Boolean(inicial.acepta_avisos),
+    rut: "",
+    password: "",
   });
   const [errores, setErrores] = useState({});
   const [error, setError] = useState("");
@@ -34,7 +87,10 @@ function FormDueno({ inicial, onGuardado, onCancelar }) {
   const guardar = async (e) => {
     e.preventDefault();
     setError("");
-    const nuevos = validarDueno(form);
+    const nuevos = {
+      ...validarDueno(form),
+      ...(esNuevo ? validarCuenta(form) : {}),
+    };
     if (!form.nombre.trim()) nuevos.nombre = "Escribe el nombre del dueño.";
     if (Object.keys(nuevos).length > 0) {
       setErrores(nuevos);
@@ -42,19 +98,26 @@ function FormDueno({ inicial, onGuardado, onCancelar }) {
     }
     setEnviando(true);
     try {
-      await api(inicial.id ? `/api/duenos/${inicial.id}` : "/api/duenos", {
-        method: inicial.id ? "PUT" : "POST",
+      await api(esNuevo ? "/api/duenos" : `/api/duenos/${inicial.id}`, {
+        method: esNuevo ? "POST" : "PUT",
         body: {
           nombre: form.nombre.trim(),
           telefono: form.telefono.trim() ? limpiarTelefono(form.telefono) : null,
           correo: form.correo.trim() || null,
           acepta_avisos: form.acepta_avisos,
+          ...(esNuevo && {
+            rut: normalizarRut(form.rut),
+            password: form.password,
+          }),
         },
       });
+      if (esNuevo) setForm({ ...duenoVacio, rut: "", password: "" });
       onGuardado(`Dueño ${form.nombre.trim()} guardado.`);
     } catch (err) {
       setError(
-        err.status === 409 ? "Ya existe un dueño con ese correo." : err.message,
+        err.status === 409
+          ? "Ya existe un usuario con ese RUT o un dueño con ese correo."
+          : err.message,
       );
     } finally {
       setEnviando(false);
@@ -113,6 +176,7 @@ function FormDueno({ inicial, onGuardado, onCancelar }) {
         />
         Autoriza recibir avisos
       </label>
+      {esNuevo && <CamposCuenta form={form} errores={errores} set={set} />}
       {error && (
         <p className="msg error" role="alert">
           {error}
@@ -121,9 +185,11 @@ function FormDueno({ inicial, onGuardado, onCancelar }) {
       <button className="primario" type="submit" disabled={enviando}>
         {enviando ? "Guardando…" : "Guardar"}
       </button>
-      <button type="button" className="link" onClick={onCancelar}>
-        Cancelar
-      </button>
+      {onCancelar && (
+        <button type="button" className="link" onClick={onCancelar}>
+          Cancelar
+        </button>
+      )}
     </form>
   );
 }
@@ -231,7 +297,8 @@ function FormMascota({ inicial, duenos, onGuardado, onCancelar }) {
 
 // ---------------------------------------------------------------------
 // Pacientes: búsqueda, lista de dueños con sus mascotas y edición.
-// puedeEditar: admin y recepción. El veterinario solo consulta.
+// puedeEditar: solo admin. El veterinario solo consulta (y la API le
+// devuelve solo sus pacientes y los dueños de esos pacientes).
 // puedeVerFicha: veterinario y admin (datos clínicos).
 // puedeEscribirFicha: solo el veterinario.
 // ---------------------------------------------------------------------

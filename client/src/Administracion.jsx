@@ -1,8 +1,16 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
-import { etiquetaRol } from "./util.js";
-
-const usuarioVacio = { tipo: "recepcion", rut: "", password: "" };
+import {
+  ERROR_PASSWORD,
+  ERROR_RUT,
+  LARGO_MINIMO_PASSWORD,
+  etiquetaRol,
+  normalizarRut,
+  rutValido,
+  validarCuenta,
+  validarVeterinario,
+} from "./util.js";
+import { CamposCuenta, FormDueno, duenoVacio } from "./Pacientes.jsx";
 
 // ---------------------------------------------------------------------
 // Respaldo y restauración
@@ -131,62 +139,312 @@ function Respaldo({ onSalir }) {
 }
 
 // ---------------------------------------------------------------------
-// Administración (solo admin): usuarios, respaldo y restauración.
+// Cambiar el RUT o asignar una contraseña nueva a un usuario
+// campo: "rut" | "password"
 // ---------------------------------------------------------------------
-export default function Administracion({ onSalir }) {
-  const [usuarios, setUsuarios] = useState([]);
-  const [form, setForm] = useState(usuarioVacio);
+function EditarUsuario({ usuario, campo, onListo, onCancelar }) {
+  const [valor, setValor] = useState("");
   const [error, setError] = useState("");
-  const [ok, setOk] = useState("");
   const [enviando, setEnviando] = useState(false);
+  const esRut = campo === "rut";
 
-  const cargar = () =>
-    api("/api/usuarios")
-      .then(setUsuarios)
-      .catch((err) => setError(err.message));
-
-  useEffect(() => {
-    cargar();
-  }, []);
-
-  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
-
-  const crear = async (e) => {
+  const guardar = async (e) => {
     e.preventDefault();
     setError("");
-    setOk("");
+    const rut = normalizarRut(valor);
+    if (esRut && !rutValido(rut)) {
+      setError(ERROR_RUT);
+      return;
+    }
+    if (!esRut && valor.length < LARGO_MINIMO_PASSWORD) {
+      setError(ERROR_PASSWORD);
+      return;
+    }
     setEnviando(true);
     try {
-      const creado = await api("/api/usuarios", {
-        method: "POST",
-        body: { ...form, rut: form.rut.trim() },
+      await api(`/api/usuarios/${usuario.id}/${esRut ? "rut" : "password"}`, {
+        method: "PATCH",
+        body: esRut ? { rut } : { password: valor },
       });
-      setOk(`Usuario ${creado.rut} creado.`);
-      setForm(usuarioVacio);
-      cargar();
+      onListo(
+        esRut
+          ? `RUT cambiado a ${rut}.`
+          : `Contraseña nueva asignada a ${usuario.rut}.`,
+      );
     } catch (err) {
-      setError(err.status === 409 ? "Ya existe un usuario con ese RUT." : err.message);
+      setError(
+        err.status === 409 ? "Ya existe un usuario con ese RUT." : err.message,
+      );
+      setEnviando(false);
+    }
+  };
+
+  return (
+    <form onSubmit={guardar} className="simple gestion" noValidate>
+      <input
+        aria-label={esRut ? "RUT nuevo" : "Contraseña nueva"}
+        type={esRut ? "text" : "password"}
+        placeholder={esRut ? "12345678-5" : "Contraseña nueva"}
+        autoComplete={esRut ? "off" : "new-password"}
+        value={valor}
+        onChange={(e) => setValor(e.target.value)}
+        autoFocus
+      />
+      <button className="primario" type="submit" disabled={enviando}>
+        Guardar
+      </button>
+      <button type="button" className="link" onClick={onCancelar}>
+        Cancelar
+      </button>
+      {error && (
+        <span className="campo-error" role="alert">
+          {error}
+        </span>
+      )}
+    </form>
+  );
+}
+
+// ---------------------------------------------------------------------
+// Alta de veterinario (con su cuenta)
+// ---------------------------------------------------------------------
+const veterinarioVacio = { nombre: "", especialidad: "", rut: "", password: "" };
+
+function FormVeterinario({ onGuardado }) {
+  const [form, setForm] = useState(veterinarioVacio);
+  const [errores, setErrores] = useState({});
+  const [error, setError] = useState("");
+  const [enviando, setEnviando] = useState(false);
+
+  const set = (k) => (e) => {
+    const valor = e.target.value;
+    setForm((f) => ({ ...f, [k]: valor }));
+    setErrores((er) => ({ ...er, [k]: undefined }));
+  };
+
+  const guardar = async (e) => {
+    e.preventDefault();
+    setError("");
+    const nuevos = { ...validarVeterinario(form), ...validarCuenta(form) };
+    if (Object.keys(nuevos).length > 0) {
+      setErrores(nuevos);
+      return;
+    }
+    setEnviando(true);
+    try {
+      await api("/api/veterinarios", {
+        method: "POST",
+        body: {
+          nombre: form.nombre.trim(),
+          especialidad: form.especialidad.trim(),
+          rut: normalizarRut(form.rut),
+          password: form.password,
+        },
+      });
+      setForm(veterinarioVacio);
+      onGuardado(`Veterinario ${form.nombre.trim()} creado.`);
+    } catch (err) {
+      setError(
+        err.status === 409 ? "Ya existe un usuario con ese RUT." : err.message,
+      );
     } finally {
       setEnviando(false);
     }
   };
 
   return (
+    <form onSubmit={guardar} noValidate>
+      <h2>Nuevo veterinario</h2>
+      <label>
+        Nombre
+        <input
+          required
+          value={form.nombre}
+          onChange={set("nombre")}
+          aria-invalid={Boolean(errores.nombre)}
+        />
+        {errores.nombre && (
+          <span className="campo-error">{errores.nombre}</span>
+        )}
+      </label>
+      <label>
+        Especialidad
+        <input
+          required
+          placeholder="Medicina general, cirugía, exóticos…"
+          value={form.especialidad}
+          onChange={set("especialidad")}
+          aria-invalid={Boolean(errores.especialidad)}
+        />
+        {errores.especialidad && (
+          <span className="campo-error">{errores.especialidad}</span>
+        )}
+      </label>
+      <CamposCuenta form={form} errores={errores} set={set} />
+      {error && (
+        <p className="msg error" role="alert">
+          {error}
+        </p>
+      )}
+      <button className="primario" type="submit" disabled={enviando}>
+        {enviando ? "Creando…" : "Crear veterinario"}
+      </button>
+    </form>
+  );
+}
+
+// ---------------------------------------------------------------------
+// Alta de otro administrador
+// ---------------------------------------------------------------------
+const cuentaVacia = { rut: "", password: "" };
+
+function FormAdmin({ onGuardado }) {
+  const [form, setForm] = useState(cuentaVacia);
+  const [errores, setErrores] = useState({});
+  const [error, setError] = useState("");
+  const [enviando, setEnviando] = useState(false);
+
+  const set = (k) => (e) => {
+    const valor = e.target.value;
+    setForm((f) => ({ ...f, [k]: valor }));
+    setErrores((er) => ({ ...er, [k]: undefined }));
+  };
+
+  const guardar = async (e) => {
+    e.preventDefault();
+    setError("");
+    const nuevos = validarCuenta(form);
+    if (Object.keys(nuevos).length > 0) {
+      setErrores(nuevos);
+      return;
+    }
+    setEnviando(true);
+    try {
+      const creado = await api("/api/usuarios", {
+        method: "POST",
+        body: { rut: normalizarRut(form.rut), password: form.password },
+      });
+      setForm(cuentaVacia);
+      onGuardado(`Administrador ${creado.rut} creado.`);
+    } catch (err) {
+      setError(
+        err.status === 409 ? "Ya existe un usuario con ese RUT." : err.message,
+      );
+    } finally {
+      setEnviando(false);
+    }
+  };
+
+  return (
+    <form onSubmit={guardar} noValidate>
+      <h2>Nuevo administrador</h2>
+      <CamposCuenta form={form} errores={errores} set={set} />
+      {error && (
+        <p className="msg error" role="alert">
+          {error}
+        </p>
+      )}
+      <button className="primario" type="submit" disabled={enviando}>
+        {enviando ? "Creando…" : "Crear administrador"}
+      </button>
+    </form>
+  );
+}
+
+// ---------------------------------------------------------------------
+// Administración (solo admin): usuarios, altas, respaldo y restauración.
+// ---------------------------------------------------------------------
+export default function Administracion({ onSalir }) {
+  const [usuarios, setUsuarios] = useState([]);
+  const [error, setError] = useState("");
+  const [ok, setOk] = useState("");
+  // null | { id, campo: "rut" | "password" }
+  const [editando, setEditando] = useState(null);
+  const [alta, setAlta] = useState("veterinario");
+
+  const cargar = () =>
+    api("/api/usuarios")
+      .then((u) => {
+        setUsuarios(u);
+        setError("");
+      })
+      .catch((err) => setError(err.message));
+
+  useEffect(() => {
+    cargar();
+  }, []);
+
+  const listo = (mensaje) => {
+    setEditando(null);
+    setOk(mensaje);
+    cargar();
+  };
+
+  const editar = (id, campo) => {
+    setOk("");
+    setEditando({ id, campo });
+  };
+
+  return (
     <main>
       <section aria-label="Usuarios">
         <h2>Usuarios</h2>
+        {ok && (
+          <p className="msg ok" role="status">
+            {ok}
+          </p>
+        )}
+        {error && (
+          <p className="msg error" role="alert">
+            {error}
+          </p>
+        )}
         <table className="tabla">
           <thead>
             <tr>
               <th>RUT</th>
-              <th>Rol</th>
+              <th>Perfil</th>
+              <th>Nombre</th>
+              <th>Acciones</th>
             </tr>
           </thead>
           <tbody>
             {usuarios.map((u) => (
               <tr key={u.id}>
-                <td>{u.rut}</td>
+                <td>
+                  {u.rut}
+                  {u.rut_provisorio && (
+                    <span className="campo-error"> (provisorio)</span>
+                  )}
+                </td>
                 <td>{etiquetaRol[u.tipo] ?? u.tipo}</td>
+                <td>{u.nombre ?? "—"}</td>
+                <td>
+                  {editando?.id === u.id ? (
+                    <EditarUsuario
+                      key={editando.campo}
+                      usuario={u}
+                      campo={editando.campo}
+                      onListo={listo}
+                      onCancelar={() => setEditando(null)}
+                    />
+                  ) : (
+                    <>
+                      <button
+                        className="link"
+                        onClick={() => editar(u.id, "rut")}
+                      >
+                        Cambiar RUT
+                      </button>
+                      <button
+                        className="link"
+                        onClick={() => editar(u.id, "password")}
+                      >
+                        Nueva contraseña
+                      </button>
+                    </>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -196,51 +454,27 @@ export default function Administracion({ onSalir }) {
       </section>
 
       <aside>
-        <form onSubmit={crear} className="simple">
-          <h2>Crear usuario</h2>
+        <form className="simple" onSubmit={(e) => e.preventDefault()}>
           <label>
-            Rol
-            <select value={form.tipo} onChange={set("tipo")}>
-              <option value="recepcion">Recepción</option>
+            Crear
+            <select
+              value={alta}
+              onChange={(e) => {
+                setOk("");
+                setAlta(e.target.value);
+              }}
+            >
               <option value="veterinario">Veterinario</option>
-              <option value="admin">Administración</option>
+              <option value="dueno">Dueño</option>
+              <option value="admin">Administrador</option>
             </select>
           </label>
-          <label>
-            RUT
-            <input
-              required
-              placeholder="12345678-9"
-              pattern="[0-9]{7,8}-[0-9Kk]"
-              value={form.rut}
-              onChange={set("rut")}
-            />
-          </label>
-          <label>
-            Contraseña
-            <input
-              type="password"
-              required
-              minLength={8}
-              autoComplete="new-password"
-              value={form.password}
-              onChange={set("password")}
-            />
-          </label>
-          {error && (
-            <p className="msg error" role="alert">
-              {error}
-            </p>
-          )}
-          {ok && (
-            <p className="msg ok" role="status">
-              {ok}
-            </p>
-          )}
-          <button className="primario" type="submit" disabled={enviando}>
-            {enviando ? "Creando…" : "Crear usuario"}
-          </button>
         </form>
+        {alta === "veterinario" && <FormVeterinario onGuardado={listo} />}
+        {alta === "dueno" && (
+          <FormDueno inicial={duenoVacio} onGuardado={listo} />
+        )}
+        {alta === "admin" && <FormAdmin onGuardado={listo} />}
       </aside>
     </main>
   );

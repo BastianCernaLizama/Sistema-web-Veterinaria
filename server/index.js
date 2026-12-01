@@ -36,14 +36,10 @@ const CURSOR = "api_cursor";
 // ---------------------------------------------------------
 
 const ADMIN = "admin";
-const RECEPCION = "recepcion";
 const VETERINARIO = "veterinario";
+const DUENO = "dueno";
 
-// Roles que pueden usar la aplicación. "cliente" es un rol antiguo que
-// se conserva en la base, pero no tiene acceso a ningún dato.
-const TODOS = [ADMIN, RECEPCION, VETERINARIO];
-// Quienes gestionan agenda, dueños y mascotas.
-const GESTION = [ADMIN, RECEPCION];
+const TODOS = [ADMIN, VETERINARIO];
 
 // ---------------------------------------------------------
 // MANEJO DE ERRORES
@@ -148,6 +144,19 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "text",
       "refcursor",
     ],
+
+    sp_alta_dueno: [
+      "integer",
+      "text",
+      "text",
+      "text",
+      "boolean",
+      "text",
+      "text",
+      "integer",
+    ],
+
+    sp_alta_veterinario: ["integer", "text", "text", "text", "text", "integer"],
 
     sp_crud_sesiones: ["char(1)", "integer", "text", "integer", "refcursor"],
 
@@ -327,9 +336,65 @@ app.use((req, res, next) =>
 // VETERINARIOS
 // ---------------------------------------------------------
 
+// ---------------------------------------------------------
+// VALIDACIÓN COMÚN
+// ---------------------------------------------------------
+
+const texto = (valor) => (typeof valor === "string" ? valor.trim() : "");
+
+// RUT: sin puntos ni espacios, K en mayúscula y con guion antes del
+// dígito verificador ("12.345.678-k" -> "12345678-K").
+function normalizarRut(valor) {
+  const limpio = texto(valor).replace(/[.\s]/g, "").toUpperCase();
+  if (limpio.includes("-") || limpio.length < 2) return limpio;
+  return `${limpio.slice(0, -1)}-${limpio.slice(-1)}`;
+}
+
+// Dígito verificador (módulo 11) de la parte numérica del RUT.
+function digitoVerificador(numero) {
+  let suma = 0;
+  let factor = 2;
+  for (const d of String(numero).split("").reverse()) {
+    suma += Number(d) * factor;
+    factor = factor === 7 ? 2 : factor + 1;
+  }
+  const resto = 11 - (suma % 11);
+  return resto === 11 ? "0" : resto === 10 ? "K" : String(resto);
+}
+
+// RUT ya normalizado con formato 12345678-9 y dígito verificador correcto.
+function rutValido(rut) {
+  const partes = /^(\d{7,8})-([\dK])$/.exec(rut);
+  return Boolean(partes) && digitoVerificador(partes[1]) === partes[2];
+}
+
+const ERROR_RUT =
+  "El RUT no es válido. Escríbelo con guion y dígito verificador, por ejemplo 12345678-5.";
+
+const LARGO_MINIMO_PASSWORD = 8;
+const ERROR_PASSWORD = `La contraseña debe tener al menos ${LARGO_MINIMO_PASSWORD} caracteres.`;
+
+const passwordValida = (password) =>
+  typeof password === "string" && password.length >= LARGO_MINIMO_PASSWORD;
+
+// RUT y contraseña inicial de una cuenta nueva. Devuelve { error } o
+// { rut, passwordHash }.
+async function leerCuenta(body) {
+  const rut = normalizarRut(body.rut);
+
+  if (!rutValido(rut)) return { error: ERROR_RUT };
+  if (!passwordValida(body.password)) return { error: ERROR_PASSWORD };
+
+  return { rut, passwordHash: await hashPassword(body.password) };
+}
+
+// ---------------------------------------------------------
+// VETERINARIOS
+// ---------------------------------------------------------
+
 app.get(
   "/api/veterinarios",
-  permitir(...TODOS),
+  permitir(ADMIN),
   h(async (_req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_veterinarios",
@@ -341,39 +406,44 @@ app.get(
   }),
 );
 
+// Crea el veterinario y su cuenta en una sola transacción.
 app.post(
   "/api/veterinarios",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
-    const { nombre, especialidad } = req.body;
+    const nombre = texto(req.body.nombre);
+    const especialidad = texto(req.body.especialidad);
 
-    if (!nombre || !nombre.trim() || !especialidad || !especialidad.trim()) {
+    if (!nombre || !especialidad) {
       return res.status(400).json({
         error: "El nombre y la especialidad del veterinario son obligatorios.",
       });
     }
 
-    const resultado = await ejecutarProcedimiento("sp_crud_veterinarios", [
-      "C",
+    const cuenta = await leerCuenta(req.body);
+
+    if (cuenta.error) {
+      return res.status(400).json({ error: cuenta.error });
+    }
+
+    const resultado = await ejecutarProcedimiento("sp_alta_veterinario", [
       null,
-      nombre.trim(),
-      especialidad.trim(),
+      nombre,
+      especialidad,
+      cuenta.rut,
+      cuenta.passwordHash,
       null,
     ]);
 
     res.status(201).json({
       id: resultado.p_id,
-      nombre: nombre.trim(),
-      especialidad: especialidad.trim(),
+      usuario_id: resultado.p_usuario_id,
+      nombre,
+      especialidad,
+      rut: cuenta.rut,
     });
   }),
 );
-
-// ---------------------------------------------------------
-// VALIDACIÓN COMÚN
-// ---------------------------------------------------------
-
-const texto = (valor) => (typeof valor === "string" ? valor.trim() : "");
 
 const FECHA_VALIDA = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -457,9 +527,10 @@ app.get(
   }),
 );
 
+// Crea el dueño y su cuenta en una sola transacción.
 app.post(
   "/api/duenos",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
     const { error, datos } = leerDueno(req.body);
 
@@ -467,24 +538,35 @@ app.post(
       return res.status(400).json({ error });
     }
 
-    const resultado = await ejecutarProcedimiento("sp_crud_duenos", [
-      "C",
+    const cuenta = await leerCuenta(req.body);
+
+    if (cuenta.error) {
+      return res.status(400).json({ error: cuenta.error });
+    }
+
+    const resultado = await ejecutarProcedimiento("sp_alta_dueno", [
       null,
       datos.nombre,
       datos.telefono,
       datos.correo,
       datos.acepta_avisos,
-      null,
+      cuenta.rut,
+      cuenta.passwordHash,
       null,
     ]);
 
-    res.status(201).json({ id: resultado.p_id, ...datos });
+    res.status(201).json({
+      id: resultado.p_id,
+      usuario_id: resultado.p_usuario_id,
+      rut: cuenta.rut,
+      ...datos,
+    });
   }),
 );
 
 app.put(
   "/api/duenos/:id",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
     const id = idDeRuta(req);
     if (!id) return idNoValido(res);
@@ -567,7 +649,7 @@ app.get(
 
 app.post(
   "/api/mascotas",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
     const { error, datos } = leerMascota(req.body);
 
@@ -593,7 +675,7 @@ app.post(
 
 app.put(
   "/api/mascotas/:id",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
     const id = idDeRuta(req);
     if (!id) return idNoValido(res);
@@ -765,7 +847,7 @@ async function generarAvisos() {
 
 app.get(
   "/api/avisos",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (_req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_avisos",
@@ -779,7 +861,7 @@ app.get(
 
 app.post(
   "/api/avisos/generar",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (_req, res) => {
     res.json({ creados: await generarAvisos() });
   }),
@@ -788,7 +870,7 @@ app.post(
 // Registra el resultado de la gestión. El responsable sale de la sesión.
 app.patch(
   "/api/avisos/:id/resultado",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
     const id = idDeRuta(req);
     if (!id) return idNoValido(res);
@@ -862,7 +944,7 @@ app.get(
 
 app.post(
   "/api/citas",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
     const { mascota_id, veterinario_id, fecha_hora, duracion_minutos, motivo } =
       req.body;
@@ -909,7 +991,7 @@ app.post(
 
 app.patch(
   "/api/citas/:id/cancelar",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
     const id = Number(req.params.id);
 
@@ -951,7 +1033,7 @@ app.patch(
 
 app.patch(
   "/api/citas/:id/estado",
-  permitir(...GESTION),
+  permitir(ADMIN),
   h(async (req, res) => {
     const id = Number(req.params.id);
     const { estado } = req.body;
@@ -1000,10 +1082,10 @@ app.patch(
 // USUARIOS
 // ---------------------------------------------------------
 
-const ROLES_CREABLES = [ADMIN, RECEPCION, VETERINARIO];
-const RUT_VALIDO = /^[0-9]{7,8}-[0-9Kk]$/;
-const LARGO_MINIMO_PASSWORD = 8;
+// Todas solo admin. Las cuentas de dueño y veterinario se crean junto
+// con la persona (POST /api/duenos y POST /api/veterinarios).
 
+// Lista con RUT, perfil, nombre de la persona y marca de RUT provisorio.
 app.get(
   "/api/usuarios",
   permitir(ADMIN),
@@ -1018,46 +1100,79 @@ app.get(
   }),
 );
 
+// Crea otro administrador.
 app.post(
   "/api/usuarios",
   permitir(ADMIN),
   h(async (req, res) => {
-    const { tipo, rut, password } = req.body;
+    const cuenta = await leerCuenta(req.body);
 
-    if (!ROLES_CREABLES.includes(tipo)) {
-      return res.status(400).json({
-        error: "El tipo debe ser admin, recepcion o veterinario.",
-      });
-    }
-
-    if (typeof rut !== "string" || typeof password !== "string" || !rut.trim()) {
-      return res
-        .status(400)
-        .json({ error: "RUT y contraseña son obligatorios." });
-    }
-
-    if (!RUT_VALIDO.test(rut.trim())) {
-      return res.status(400).json({
-        error: "Escribe el RUT sin puntos y con guion, por ejemplo 12345678-9.",
-      });
-    }
-
-    if (password.length < LARGO_MINIMO_PASSWORD) {
-      return res.status(400).json({
-        error: `La contraseña debe tener al menos ${LARGO_MINIMO_PASSWORD} caracteres.`,
-      });
+    if (cuenta.error) {
+      return res.status(400).json({ error: cuenta.error });
     }
 
     const resultado = await ejecutarProcedimiento("sp_crud_usuarios", [
       "C",
       null,
-      tipo,
-      rut.trim(),
-      await hashPassword(password),
+      ADMIN,
+      cuenta.rut,
+      cuenta.passwordHash,
       null,
     ]);
 
-    res.status(201).json({ id: resultado.p_id, tipo, rut: rut.trim() });
+    res.status(201).json({ id: resultado.p_id, tipo: ADMIN, rut: cuenta.rut });
+  }),
+);
+
+// Cambia el RUT de cualquier usuario; deja de ser provisorio.
+app.patch(
+  "/api/usuarios/:id/rut",
+  permitir(ADMIN),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const rut = normalizarRut(req.body.rut);
+
+    if (!rutValido(rut)) {
+      return res.status(400).json({ error: ERROR_RUT });
+    }
+
+    await ejecutarProcedimiento("sp_crud_usuarios", [
+      "U",
+      id,
+      null,
+      rut,
+      null,
+      null,
+    ]);
+
+    res.json({ id, rut, rut_provisorio: false });
+  }),
+);
+
+// Asigna una contraseña nueva a cualquier usuario.
+app.patch(
+  "/api/usuarios/:id/password",
+  permitir(ADMIN),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    if (!passwordValida(req.body.password)) {
+      return res.status(400).json({ error: ERROR_PASSWORD });
+    }
+
+    await ejecutarProcedimiento("sp_crud_usuarios", [
+      "U",
+      id,
+      null,
+      null,
+      await hashPassword(req.body.password),
+      null,
+    ]);
+
+    res.json({ ok: true });
   }),
 );
 
@@ -1154,7 +1269,7 @@ app.post(
 
     const [usuario] = await ejecutarProcedimiento(
       "sp_crud_usuarios",
-      ["L", null, null, rut.trim(), null, CURSOR],
+      ["L", null, null, normalizarRut(rut), null, CURSOR],
       true,
     );
 
@@ -1174,13 +1289,15 @@ app.post(
       return res.status(401).json({ error: "RUT o contraseña incorrectos." });
     }
 
-    // Contraseña antigua en texto plano: se guarda hasheada.
+    // Contraseña en texto plano (antigua o provisoria): se guarda
+    // hasheada. El RUT va en NULL para no cambiarlo ni quitarle la marca
+    // de provisorio.
     if (antigua) {
       await ejecutarProcedimiento("sp_crud_usuarios", [
         "U",
         usuario.id,
-        usuario.tipo,
-        usuario.rut,
+        null,
+        null,
         await hashPassword(password),
         null,
       ]);
@@ -1201,12 +1318,12 @@ app.post(
       id: usuario.id,
       tipo: usuario.tipo,
       rut: usuario.rut,
+      nombre: usuario.nombre,
     });
   }),
 );
 
-// Cualquier usuario con sesión (incluido el rol antiguo "cliente")
-// puede cerrarla.
+// Cualquier usuario con sesión puede cerrarla.
 app.post(
   "/api/logout",
   h(async (req, res) => {

@@ -344,4 +344,174 @@ BEGIN
 END;
 $$;
 
+-- =====================================================================
+-- ETAPA 2 · ALTAS CON CUENTA Y ADMINISTRACIÓN DE USUARIOS
+-- =====================================================================
+-- sp_crud_usuarios y sp_crud_sesiones conservan su firma (solo cambian
+-- las columnas que devuelven y la operación U de usuarios).
+-- sp_alta_dueno y sp_alta_veterinario son nuevos: crean la persona y su
+-- cuenta en la misma transacción.
+
+CREATE OR REPLACE PROCEDURE sp_crud_usuarios(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_tipo TEXT,
+    IN p_rut TEXT,
+    IN p_password_hash TEXT,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            INSERT INTO usuarios (tipo, rut, password_hash)
+            VALUES (p_tipo, p_rut, p_password_hash)
+            RETURNING id INTO p_id;
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT u.id,
+                       u.tipo,
+                       u.rut,
+                       u.rut_provisorio,
+                       u.dueno_id,
+                       u.veterinario_id,
+                       COALESCE(d.nombre, v.nombre) AS nombre,
+                       u.creado_en
+                FROM usuarios u
+                LEFT JOIN duenos d
+                    ON d.id = u.dueno_id
+                LEFT JOIN veterinarios v
+                    ON v.id = u.veterinario_id
+                WHERE p_id IS NULL OR u.id = p_id
+                ORDER BY u.tipo, COALESCE(d.nombre, v.nombre), u.rut;
+
+        WHEN 'L' THEN
+            OPEN p_resultado FOR
+                SELECT u.id,
+                       u.tipo,
+                       u.rut,
+                       u.password_hash,
+                       u.dueno_id,
+                       u.veterinario_id,
+                       COALESCE(d.nombre, v.nombre) AS nombre
+                FROM usuarios u
+                LEFT JOIN duenos d
+                    ON d.id = u.dueno_id
+                LEFT JOIN veterinarios v
+                    ON v.id = u.veterinario_id
+                WHERE upper(u.rut) = upper(p_rut);
+
+        WHEN 'U' THEN
+            UPDATE usuarios
+            SET rut = COALESCE(p_rut, rut),
+                rut_provisorio = CASE
+                                     WHEN p_rut IS NOT NULL THEN false
+                                     ELSE rut_provisorio
+                                 END,
+                password_hash = COALESCE(p_password_hash, password_hash)
+            WHERE id = p_id;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Usuario no encontrado.'
+                    USING ERRCODE = 'no_data_found';
+            END IF;
+
+        WHEN 'D' THEN
+            DELETE FROM usuarios
+            WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE sp_alta_dueno(
+    INOUT p_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_telefono TEXT,
+    IN p_correo TEXT,
+    IN p_acepta_avisos BOOLEAN,
+    IN p_rut TEXT,
+    IN p_password_hash TEXT,
+    INOUT p_usuario_id INTEGER
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO duenos (nombre, telefono, correo, acepta_avisos)
+    VALUES (p_nombre, p_telefono, p_correo, COALESCE(p_acepta_avisos, false))
+    RETURNING id INTO p_id;
+
+    INSERT INTO usuarios (tipo, rut, password_hash, dueno_id)
+    VALUES ('dueno', p_rut, p_password_hash, p_id)
+    RETURNING id INTO p_usuario_id;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE sp_alta_veterinario(
+    INOUT p_id INTEGER,
+    IN p_nombre TEXT,
+    IN p_especialidad TEXT,
+    IN p_rut TEXT,
+    IN p_password_hash TEXT,
+    INOUT p_usuario_id INTEGER
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO veterinarios (nombre, especialidad)
+    VALUES (p_nombre, p_especialidad)
+    RETURNING id INTO p_id;
+
+    INSERT INTO usuarios (tipo, rut, password_hash, veterinario_id)
+    VALUES ('veterinario', p_rut, p_password_hash, p_id)
+    RETURNING id INTO p_usuario_id;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE sp_crud_sesiones(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_token_hash TEXT,
+    IN p_usuario_id INTEGER,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            DELETE FROM sesiones
+            WHERE expira_en <= now();
+
+            INSERT INTO sesiones (token_hash, usuario_id, expira_en)
+            VALUES (p_token_hash, p_usuario_id, now() + interval '8 hours')
+            RETURNING id INTO p_id;
+
+        WHEN 'L' THEN
+            OPEN p_resultado FOR
+                SELECT u.id, u.tipo, u.rut, u.dueno_id, u.veterinario_id
+                FROM sesiones s
+                JOIN usuarios u
+                    ON u.id = s.usuario_id
+                WHERE s.token_hash = p_token_hash
+                  AND s.expira_en > now();
+
+        WHEN 'D' THEN
+            DELETE FROM sesiones
+            WHERE token_hash = p_token_hash;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
 COMMIT;
