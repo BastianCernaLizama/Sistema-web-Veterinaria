@@ -12,7 +12,14 @@ const pool = new pg.Pool({
 
 const app = express();
 
-app.use(cors());
+// CORS_ORIGIN: URL del cliente publicado (p. ej. https://mi-app.vercel.app).
+// Se pueden indicar varias separadas por comas. Si no está definida, se
+// permite cualquier origen (útil para desarrollo local).
+const corsOrigin = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(",").map((o) => o.trim().replace(/\/+$/, "")).filter(Boolean)
+  : null;
+
+app.use(cors(corsOrigin ? { origin: corsOrigin } : undefined));
 app.use(express.json());
 
 const CURSOR = "api_cursor";

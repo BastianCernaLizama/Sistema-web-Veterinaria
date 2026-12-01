@@ -89,8 +89,12 @@ function minLocal() {
   return d.toISOString().slice(0, 16);
 }
 
+// URL base de la API. En producción viene de VITE_API_URL (p. ej. la URL de
+// Render). Si no está definida, se usan rutas relativas y el proxy de Vite.
+const API_URL = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+
 async function api(url, options = {}) {
-  const res = await fetch(url, {
+  const res = await fetch(`${API_URL}${url}`, {
     ...options,
     headers: { "Content-Type": "application/json" },
     body: options.body ? JSON.stringify(options.body) : undefined,
