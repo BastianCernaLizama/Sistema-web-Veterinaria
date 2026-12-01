@@ -639,4 +639,168 @@ BEGIN
 END;
 $$;
 
+-- =====================================================================
+-- ETAPA 6 · RESPALDO Y RESTAURACIÓN
+-- =====================================================================
+
+-- =========================================================
+-- RESPALDO Y RESTAURACIÓN
+-- =========================================================
+-- El respaldo es un JSON con version, generado_en y el contenido de
+-- cada tabla. Incluye usuarios con su tipo y hash de contraseña, para
+-- conservar los permisos. Las sesiones no se respaldan.
+
+CREATE OR REPLACE PROCEDURE sp_respaldo(
+    INOUT p_datos JSONB
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    p_datos := jsonb_build_object(
+        'version', 1,
+        'generado_en', now(),
+        'duenos', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
+                         FROM duenos t), '[]'::jsonb),
+        'veterinarios', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
+                         FROM veterinarios t), '[]'::jsonb),
+        'mascotas', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
+                         FROM mascotas t), '[]'::jsonb),
+        'citas', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
+                         FROM citas t), '[]'::jsonb),
+        'usuarios', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
+                         FROM usuarios t), '[]'::jsonb),
+        'antecedentes', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
+                         FROM antecedentes t), '[]'::jsonb),
+        'registros_preventivos', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
+                         FROM registros_preventivos t), '[]'::jsonb),
+        'avisos', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id)
+                         FROM avisos t), '[]'::jsonb)
+    );
+END;
+$$;
+
+-- Reemplaza TODOS los datos por los del respaldo. Corre dentro de la
+-- transacción de quien lo llama: ante cualquier error no queda nada a
+-- medias. Conserva los id, reajusta las secuencias y borra las
+-- sesiones. Devuelve en p_resumen cuántas filas restauró por tabla.
+
+CREATE OR REPLACE PROCEDURE sp_restaurar(
+    IN p_datos JSONB,
+    INOUT p_resumen JSONB
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_tabla TEXT;
+    v_filas INTEGER;
+BEGIN
+    -- 1. Validar la estructura.
+    IF jsonb_typeof(p_datos) IS DISTINCT FROM 'object'
+       OR (p_datos ->> 'version') IS DISTINCT FROM '1' THEN
+        RAISE EXCEPTION 'El archivo no es un respaldo compatible.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    FOREACH v_tabla IN ARRAY ARRAY['usuarios', 'duenos', 'veterinarios', 'mascotas', 'citas', 'antecedentes', 'registros_preventivos', 'avisos'] LOOP
+        IF jsonb_typeof(p_datos -> v_tabla) IS DISTINCT FROM 'array' THEN
+            RAISE EXCEPTION 'El respaldo no tiene la estructura esperada (falta la tabla %).', v_tabla
+                USING ERRCODE = 'check_violation';
+        END IF;
+    END LOOP;
+
+    -- Sin un administrador nadie podría volver a entrar.
+    IF NOT EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements(p_datos -> 'usuarios') u
+        WHERE u ->> 'tipo' = 'admin'
+    ) THEN
+        RAISE EXCEPTION 'El respaldo no tiene ningún usuario administrador.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    -- 2. Vaciar las tablas (y las sesiones).
+    TRUNCATE avisos, registros_preventivos, antecedentes, sesiones, citas,
+             mascotas, duenos, veterinarios, usuarios
+        RESTART IDENTITY;
+
+    -- 3. Insertar respetando las claves foráneas y conservando los id.
+    p_resumen := '{}'::jsonb;
+
+    INSERT INTO usuarios (id, tipo, rut, password_hash, creado_en)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, tipo, rut, password_hash, creado_en
+    FROM jsonb_populate_recordset(NULL::usuarios, p_datos -> 'usuarios');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('usuarios', v_filas);
+
+    INSERT INTO duenos (id, nombre, telefono, correo, creado_en, acepta_avisos)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, nombre, telefono, correo, creado_en, acepta_avisos
+    FROM jsonb_populate_recordset(NULL::duenos, p_datos -> 'duenos');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('duenos', v_filas);
+
+    INSERT INTO veterinarios (id, nombre, especialidad)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, nombre, especialidad
+    FROM jsonb_populate_recordset(NULL::veterinarios, p_datos -> 'veterinarios');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('veterinarios', v_filas);
+
+    INSERT INTO mascotas (id, dueno_id, nombre, especie, raza, fecha_nacimiento, creado_en)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, dueno_id, nombre, especie, raza, fecha_nacimiento, creado_en
+    FROM jsonb_populate_recordset(NULL::mascotas, p_datos -> 'mascotas');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('mascotas', v_filas);
+
+    INSERT INTO citas (id, mascota_id, veterinario_id, fecha_hora, duracion_minutos, motivo, estado, creada_en, actualizada_en)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, mascota_id, veterinario_id, fecha_hora, duracion_minutos, motivo, estado, creada_en, actualizada_en
+    FROM jsonb_populate_recordset(NULL::citas, p_datos -> 'citas');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('citas', v_filas);
+
+    INSERT INTO antecedentes (id, mascota_id, autor_id, nota, creado_en)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, mascota_id, autor_id, nota, creado_en
+    FROM jsonb_populate_recordset(NULL::antecedentes, p_datos -> 'antecedentes');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('antecedentes', v_filas);
+
+    INSERT INTO registros_preventivos (id, mascota_id, tipo, fecha, profesional_id, proxima_fecha, creado_en)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, mascota_id, tipo, fecha, profesional_id, proxima_fecha, creado_en
+    FROM jsonb_populate_recordset(NULL::registros_preventivos, p_datos -> 'registros_preventivos');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('registros_preventivos', v_filas);
+
+    INSERT INTO avisos (id, registro_id, estado, resultado, responsable_id, gestionado_en, fecha_revision, creado_en)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, registro_id, estado, resultado, responsable_id, gestionado_en, fecha_revision, creado_en
+    FROM jsonb_populate_recordset(NULL::avisos, p_datos -> 'avisos');
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    p_resumen := p_resumen || jsonb_build_object('avisos', v_filas);
+
+    -- El trigger de citas pone actualizada_en = now(); se repone el
+    -- valor original (esta actualización no dispara el trigger).
+    UPDATE citas c
+    SET actualizada_en = r.actualizada_en
+    FROM jsonb_populate_recordset(NULL::citas, p_datos -> 'citas') r
+    WHERE c.id = r.id
+      AND r.actualizada_en IS NOT NULL;
+
+    -- 4. Reajustar las secuencias al id máximo de cada tabla.
+    FOREACH v_tabla IN ARRAY ARRAY['usuarios', 'duenos', 'veterinarios', 'mascotas', 'citas', 'antecedentes', 'registros_preventivos', 'avisos'] LOOP
+        EXECUTE format(
+            'SELECT setval(pg_get_serial_sequence(%L, ''id''),
+                           COALESCE((SELECT max(id) FROM %I), 0) + 1,
+                           false)',
+            'public.' || v_tabla,
+            v_tabla
+        );
+    END LOOP;
+END;
+$$;
+
 COMMIT;

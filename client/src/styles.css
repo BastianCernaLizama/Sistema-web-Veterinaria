@@ -66,3 +66,4 @@ textarea:focus-visible { outline: 3px solid var(--ambar); outline-offset: 1px; }
 form.gestion { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0; border: 0; background: none; }
 form.gestion .primario { padding: 8px 12px; }
 .campo-error { color: #8a2a19; font-size: .8rem; font-weight: 600; }
+.respaldo { margin-top: 32px; }

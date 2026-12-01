@@ -173,6 +173,10 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
 
     sp_generar_avisos: ["integer"],
 
+    sp_respaldo: ["jsonb"],
+
+    sp_restaurar: ["jsonb", "jsonb"],
+
     sp_crud_avisos: [
       "char(1)",
       "integer",
@@ -312,8 +316,12 @@ const permitir =
     next();
   };
 
-// El cuerpo JSON se lee después de validar la sesión.
-app.use(express.json());
+// El cuerpo JSON se lee después de validar la sesión. La restauración
+// lee su propio cuerpo (más grande) solo después de validar el rol.
+const leerJson = express.json();
+app.use((req, res, next) =>
+  req.path === "/api/restaurar" ? next() : leerJson(req, res, next),
+);
 
 // ---------------------------------------------------------
 // VETERINARIOS
@@ -1050,6 +1058,66 @@ app.post(
     ]);
 
     res.status(201).json({ id: resultado.p_id, tipo, rut: rut.trim() });
+  }),
+);
+
+// ---------------------------------------------------------
+// RESPALDO Y RESTAURACIÓN (solo admin)
+// ---------------------------------------------------------
+
+const TABLAS_RESPALDO = [
+  "duenos",
+  "veterinarios",
+  "mascotas",
+  "citas",
+  "usuarios",
+  "antecedentes",
+  "registros_preventivos",
+  "avisos",
+];
+
+app.get(
+  "/api/respaldo",
+  permitir(ADMIN),
+  h(async (_req, res) => {
+    const { p_datos } = await ejecutarProcedimiento("sp_respaldo", [null]);
+
+    res.json(p_datos);
+  }),
+);
+
+app.post(
+  "/api/restaurar",
+  permitir(ADMIN),
+  express.json({ limit: "20mb" }),
+  h(async (req, res) => {
+    const { confirmar, respaldo } = req.body ?? {};
+
+    if (confirmar !== "RESTAURAR") {
+      return res.status(400).json({
+        error: 'Para restaurar debes confirmar escribiendo "RESTAURAR".',
+      });
+    }
+
+    const valido =
+      respaldo &&
+      typeof respaldo === "object" &&
+      respaldo.version === 1 &&
+      TABLAS_RESPALDO.every((t) => Array.isArray(respaldo[t]));
+
+    if (!valido) {
+      return res.status(400).json({
+        error: "El archivo no tiene la estructura de un respaldo válido.",
+      });
+    }
+
+    // Todo ocurre en una sola transacción: si algo falla, ROLLBACK.
+    const { p_resumen } = await ejecutarProcedimiento("sp_restaurar", [
+      JSON.stringify(respaldo),
+      null,
+    ]);
+
+    res.json({ ok: true, restaurado: p_resumen });
   }),
 );
 

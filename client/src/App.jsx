@@ -38,7 +38,7 @@ const PESTANAS = [
     id: "administracion",
     titulo: "Administración",
     roles: ["admin"],
-    vista: () => <Administracion />,
+    vista: (_u, salir) => <Administracion onSalir={salir} />,
   },
 ];
 
