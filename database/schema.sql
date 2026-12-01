@@ -394,10 +394,24 @@ END;
 $$;
 
 
+-- =========================================================
+-- USUARIOS Y ROLES
+-- =========================================================
+-- Roles:
+--   admin        usuarios, respaldo, agenda, pacientes y avisos;
+--                lee (pero no escribe) datos clínicos.
+--   recepcion    agenda, pacientes y avisos. Sin datos clínicos.
+--   veterinario  agenda y pacientes en lectura; datos clínicos.
+--   cliente      rol antiguo: se conserva solo para no romper filas
+--                existentes. No tiene acceso a ningún dato.
+-- password_hash guarda "scrypt$<sal>$<hash>". Las contraseñas antiguas
+-- en texto plano se convierten a scrypt en el siguiente login.
 CREATE TABLE usuarios (
     id             INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     tipo           TEXT        NOT NULL
-                               CHECK (tipo IN ('admin', 'cliente')),
+                               CONSTRAINT usuarios_tipo_check
+                               CHECK (tipo IN ('admin', 'recepcion',
+                                               'veterinario', 'cliente')),
     rut            TEXT        NOT NULL
                                CHECK (rut ~ '^[0-9]{7,8}-[0-9Kk]$'),
     password_hash  TEXT        NOT NULL
@@ -468,6 +482,75 @@ BEGIN
         WHEN 'D' THEN
             DELETE FROM usuarios
             WHERE id = p_id;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+
+-- =========================================================
+-- SESIONES
+-- =========================================================
+-- Se guarda solo el hash SHA-256 del token; el token en claro lo tiene
+-- únicamente el navegador. Cada sesión dura 8 horas.
+CREATE TABLE sesiones (
+    id          INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    token_hash  TEXT        NOT NULL UNIQUE
+                            CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+    usuario_id  INTEGER     NOT NULL
+                            REFERENCES usuarios (id)
+                            ON DELETE CASCADE,
+    creada_en   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expira_en   TIMESTAMPTZ NOT NULL
+);
+
+-- Cubre la FK usuario_id.
+CREATE INDEX sesiones_usuario_idx
+    ON sesiones (usuario_id);
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: SESIONES
+-- =========================================================
+-- Operaciones:
+--   C  crear sesión (borra antes las vencidas)
+--   L  buscar una sesión vigente por hash del token (devuelve el usuario)
+--   D  cerrar sesión (borra por hash del token)
+
+CREATE PROCEDURE sp_crud_sesiones(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_token_hash TEXT,
+    IN p_usuario_id INTEGER,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'C' THEN
+            DELETE FROM sesiones
+            WHERE expira_en <= now();
+
+            INSERT INTO sesiones (token_hash, usuario_id, expira_en)
+            VALUES (p_token_hash, p_usuario_id, now() + interval '8 hours')
+            RETURNING id INTO p_id;
+
+        WHEN 'L' THEN
+            OPEN p_resultado FOR
+                SELECT u.id, u.tipo, u.rut
+                FROM sesiones s
+                JOIN usuarios u
+                    ON u.id = s.usuario_id
+                WHERE s.token_hash = p_token_hash
+                  AND s.expira_en > now();
+
+        WHEN 'D' THEN
+            DELETE FROM sesiones
+            WHERE token_hash = p_token_hash;
 
         ELSE
             RAISE EXCEPTION 'Operación no válida: %', p_operacion;

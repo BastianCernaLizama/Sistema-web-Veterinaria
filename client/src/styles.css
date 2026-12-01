@@ -40,3 +40,15 @@ input:focus-visible, select:focus-visible, button:focus-visible { outline: 3px s
 .msg { margin: 0; padding: 8px 10px; border-radius: 4px; font-size: .875rem; }
 .error { background: #fbe5e0; color: #8a2a19; }
 .ok { background: var(--menta); color: var(--pino-osc); }
+
+/* Pestañas, tablas y formularios no fijos (secciones por rol) */
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: -12px 0 24px; }
+.tabs button { background: var(--papel); border: 1px solid var(--borde); border-radius: 4px; padding: 8px 14px;
+  font: inherit; color: var(--tinta); cursor: pointer; }
+.tabs button[aria-current="page"] { background: var(--pino); border-color: var(--pino); color: #fff; font-weight: 700; }
+.ancho { grid-column: 1 / -1; }
+form.simple { position: static; }
+section h2 { font-size: 1.25rem; color: var(--pino); margin: 0 0 12px; }
+.tabla { width: 100%; border-collapse: collapse; background: var(--papel); border: 1px solid var(--borde); }
+.tabla th, .tabla td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--borde); font-size: .875rem; vertical-align: top; }
+label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 400; }

@@ -1,7 +1,11 @@
 import "dotenv/config";
+import crypto from "node:crypto";
+import { promisify } from "node:util";
 import express from "express";
 import cors from "cors";
 import pg from "pg";
+
+const scrypt = promisify(crypto.scrypt);
 
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
@@ -20,16 +24,29 @@ const corsOrigin = process.env.CORS_ORIGIN
   : null;
 
 app.use(cors(corsOrigin ? { origin: corsOrigin } : undefined));
-app.use(express.json());
 
 const CURSOR = "api_cursor";
+
+// ---------------------------------------------------------
+// ROLES
+// ---------------------------------------------------------
+
+const ADMIN = "admin";
+const RECEPCION = "recepcion";
+const VETERINARIO = "veterinario";
+
+// Roles que pueden usar la aplicación. "cliente" es un rol antiguo que
+// se conserva en la base, pero no tiene acceso a ningún dato.
+const TODOS = [ADMIN, RECEPCION, VETERINARIO];
+// Quienes gestionan agenda, dueños y mascotas.
+const GESTION = [ADMIN, RECEPCION];
 
 // ---------------------------------------------------------
 // MANEJO DE ERRORES
 // ---------------------------------------------------------
 
-const h = (fn) => (req, res) =>
-  fn(req, res).catch((e) => {
+const h = (fn) => (req, res, next) =>
+  fn(req, res, next).catch((e) => {
     console.error(e);
 
     if (e.code === "23P01" || e.code === "23505") {
@@ -47,6 +64,23 @@ const h = (fn) => (req, res) =>
     if (e.code === "P0002") {
       return res.status(404).json({
         error: "Registro no encontrado.",
+      });
+    }
+
+    // 23514: regla de validación de la base. Si viene de un RAISE propio
+    // (sin nombre de restricción), su mensaje ya está escrito en español.
+    if (e.code === "23514") {
+      return res.status(400).json({
+        error: e.constraint
+          ? "Los datos no cumplen las reglas de validación."
+          : e.message,
+      });
+    }
+
+    // Fechas o números con formato no válido.
+    if (["22007", "22008", "22P02", "22003"].includes(e.code)) {
+      return res.status(400).json({
+        error: "Algún dato tiene un formato no válido.",
       });
     }
 
@@ -100,6 +134,8 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "text",
       "refcursor",
     ],
+
+    sp_crud_sesiones: ["char(1)", "integer", "text", "integer", "refcursor"],
   };
 
   try {
@@ -142,11 +178,105 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
 }
 
 // ---------------------------------------------------------
+// CONTRASEÑAS Y TOKENS
+// ---------------------------------------------------------
+
+// Formato guardado: "scrypt$<sal hex>$<hash hex>".
+async function hashPassword(password) {
+  const sal = crypto.randomBytes(16).toString("hex");
+  const hash = await scrypt(password, sal, 64);
+  return `scrypt$${sal}$${hash.toString("hex")}`;
+}
+
+const sha256 = (texto) => crypto.createHash("sha256").update(texto).digest();
+
+// Devuelve { ok, antigua }. "antigua" indica que lo guardado era una
+// contraseña en texto plano (anterior a scrypt) que hay que rehashear.
+async function verificarPassword(password, guardado) {
+  if (guardado.startsWith("scrypt$")) {
+    const [, sal, hashHex] = guardado.split("$");
+    const esperado = Buffer.from(hashHex || "", "hex");
+
+    if (!sal || esperado.length === 0) {
+      return { ok: false, antigua: false };
+    }
+
+    const calculado = await scrypt(password, sal, esperado.length);
+
+    return { ok: crypto.timingSafeEqual(esperado, calculado), antigua: false };
+  }
+
+  // Texto plano: se comparan los SHA-256 para que ambos buffers tengan
+  // el mismo largo y la comparación sea de tiempo constante.
+  return {
+    ok: crypto.timingSafeEqual(sha256(password), sha256(guardado)),
+    antigua: true,
+  };
+}
+
+const hashToken = (token) => sha256(token).toString("hex");
+
+// ---------------------------------------------------------
+// SESIÓN Y PERMISOS
+// ---------------------------------------------------------
+
+// Todas las rutas /api exigen una sesión válida, salvo el login.
+app.use(
+  "/api",
+  h(async (req, res, next) => {
+    if (req.method === "POST" && req.path === "/login") return next();
+
+    const coincide = /^Bearer ([0-9a-f]{64})$/.exec(
+      req.get("authorization") || "",
+    );
+
+    if (!coincide) {
+      return res.status(401).json({ error: "Debes iniciar sesión." });
+    }
+
+    const tokenHash = hashToken(coincide[1]);
+
+    const [usuario] = await ejecutarProcedimiento(
+      "sp_crud_sesiones",
+      ["L", null, tokenHash, null, CURSOR],
+      true,
+    );
+
+    if (!usuario) {
+      return res
+        .status(401)
+        .json({ error: "Tu sesión expiró. Inicia sesión de nuevo." });
+    }
+
+    req.usuario = usuario;
+    req.tokenHash = tokenHash;
+    next();
+  }),
+);
+
+// Deja pasar solo a los roles indicados (403 para el resto).
+const permitir =
+  (...roles) =>
+  (req, res, next) => {
+    if (!roles.includes(req.usuario?.tipo)) {
+      return res
+        .status(403)
+        .json({ error: "No tienes permiso para realizar esta acción." });
+    }
+
+    next();
+  };
+
+// El cuerpo JSON se lee después de validar la sesión.
+app.use(express.json());
+
+// ---------------------------------------------------------
 // VETERINARIOS
 // ---------------------------------------------------------
 
 app.get(
   "/api/veterinarios",
+  permitir(...TODOS),
   h(async (_req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_veterinarios",
@@ -160,6 +290,7 @@ app.get(
 
 app.post(
   "/api/veterinarios",
+  permitir(...GESTION),
   h(async (req, res) => {
     const { nombre, especialidad } = req.body;
 
@@ -191,6 +322,7 @@ app.post(
 
 app.get(
   "/api/duenos",
+  permitir(...TODOS),
   h(async (_req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_duenos",
@@ -204,6 +336,7 @@ app.get(
 
 app.post(
   "/api/duenos",
+  permitir(...GESTION),
   h(async (req, res) => {
     const { nombre, telefono, correo } = req.body;
 
@@ -237,6 +370,7 @@ app.post(
 
 app.get(
   "/api/mascotas",
+  permitir(...TODOS),
   h(async (_req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_mascotas",
@@ -250,6 +384,7 @@ app.get(
 
 app.post(
   "/api/mascotas",
+  permitir(...GESTION),
   h(async (req, res) => {
     const { dueno_id, nombre, especie, raza, fecha_nacimiento } = req.body;
 
@@ -287,6 +422,7 @@ app.post(
 
 app.get(
   "/api/citas",
+  permitir(...TODOS),
   h(async (req, res) => {
     const rows = await ejecutarProcedimiento(
       "sp_crud_citas",
@@ -313,6 +449,7 @@ app.get(
 
 app.post(
   "/api/citas",
+  permitir(...GESTION),
   h(async (req, res) => {
     const { mascota_id, veterinario_id, fecha_hora, duracion_minutos, motivo } =
       req.body;
@@ -359,6 +496,7 @@ app.post(
 
 app.patch(
   "/api/citas/:id/cancelar",
+  permitir(...GESTION),
   h(async (req, res) => {
     const id = Number(req.params.id);
 
@@ -400,6 +538,7 @@ app.patch(
 
 app.patch(
   "/api/citas/:id/estado",
+  permitir(...GESTION),
   h(async (req, res) => {
     const id = Number(req.params.id);
     const { estado } = req.body;
@@ -445,24 +584,55 @@ app.patch(
 );
 
 // ---------------------------------------------------------
-// USUARIOS Y LOGIN
+// USUARIOS
 // ---------------------------------------------------------
 
-// Crear usuario (solo para pruebas o para un admin que registra clientes)
+const ROLES_CREABLES = [ADMIN, RECEPCION, VETERINARIO];
+const RUT_VALIDO = /^[0-9]{7,8}-[0-9Kk]$/;
+const LARGO_MINIMO_PASSWORD = 8;
+
+app.get(
+  "/api/usuarios",
+  permitir(ADMIN),
+  h(async (_req, res) => {
+    const rows = await ejecutarProcedimiento(
+      "sp_crud_usuarios",
+      ["R", null, null, null, null, CURSOR],
+      true,
+    );
+
+    res.json(rows);
+  }),
+);
+
 app.post(
   "/api/usuarios",
+  permitir(ADMIN),
   h(async (req, res) => {
     const { tipo, rut, password } = req.body;
 
-    if (!["admin", "cliente"].includes(tipo)) {
-      return res
-        .status(400)
-        .json({ error: "El tipo debe ser admin o cliente." });
+    if (!ROLES_CREABLES.includes(tipo)) {
+      return res.status(400).json({
+        error: "El tipo debe ser admin, recepcion o veterinario.",
+      });
     }
-    if (!rut || !password) {
+
+    if (typeof rut !== "string" || typeof password !== "string" || !rut.trim()) {
       return res
         .status(400)
         .json({ error: "RUT y contraseña son obligatorios." });
+    }
+
+    if (!RUT_VALIDO.test(rut.trim())) {
+      return res.status(400).json({
+        error: "Escribe el RUT sin puntos y con guion, por ejemplo 12345678-9.",
+      });
+    }
+
+    if (password.length < LARGO_MINIMO_PASSWORD) {
+      return res.status(400).json({
+        error: `La contraseña debe tener al menos ${LARGO_MINIMO_PASSWORD} caracteres.`,
+      });
     }
 
     const resultado = await ejecutarProcedimiento("sp_crud_usuarios", [
@@ -470,20 +640,29 @@ app.post(
       null,
       tipo,
       rut.trim(),
-      password,
+      await hashPassword(password),
       null,
     ]);
 
     res.status(201).json({ id: resultado.p_id, tipo, rut: rut.trim() });
   }),
 );
-// Login
+
+// ---------------------------------------------------------
+// LOGIN Y LOGOUT
+// ---------------------------------------------------------
+
 app.post(
   "/api/login",
   h(async (req, res) => {
-    const { rut, password } = req.body;
+    const { rut, password } = req.body ?? {};
 
-    if (!rut || !password) {
+    if (
+      typeof rut !== "string" ||
+      typeof password !== "string" ||
+      !rut.trim() ||
+      !password
+    ) {
       return res
         .status(400)
         .json({ error: "RUT y contraseña son obligatorios." });
@@ -495,17 +674,87 @@ app.post(
       true,
     );
 
-    if (!usuario || password !== usuario.password_hash) {
+    if (!usuario) {
+      // Se calcula un hash igual, para que el tiempo de respuesta no
+      // delate si el RUT existe.
+      await hashPassword(password);
       return res.status(401).json({ error: "RUT o contraseña incorrectos." });
     }
 
-    res.json({ id: usuario.id, tipo: usuario.tipo, rut: usuario.rut });
+    const { ok, antigua } = await verificarPassword(
+      password,
+      usuario.password_hash,
+    );
+
+    if (!ok) {
+      return res.status(401).json({ error: "RUT o contraseña incorrectos." });
+    }
+
+    // Contraseña antigua en texto plano: se guarda hasheada.
+    if (antigua) {
+      await ejecutarProcedimiento("sp_crud_usuarios", [
+        "U",
+        usuario.id,
+        usuario.tipo,
+        usuario.rut,
+        await hashPassword(password),
+        null,
+      ]);
+    }
+
+    const token = crypto.randomBytes(32).toString("hex");
+
+    await ejecutarProcedimiento("sp_crud_sesiones", [
+      "C",
+      null,
+      hashToken(token),
+      usuario.id,
+      null,
+    ]);
+
+    res.json({
+      token,
+      id: usuario.id,
+      tipo: usuario.tipo,
+      rut: usuario.rut,
+    });
+  }),
+);
+
+// Cualquier usuario con sesión (incluido el rol antiguo "cliente")
+// puede cerrarla.
+app.post(
+  "/api/logout",
+  h(async (req, res) => {
+    await ejecutarProcedimiento("sp_crud_sesiones", [
+      "D",
+      null,
+      req.tokenHash,
+      null,
+      null,
+    ]);
+
+    res.json({ ok: true });
   }),
 );
 
 // ---------------------------------------------------------
 // INICIAR SERVIDOR
 // ---------------------------------------------------------
+
+// Errores del lector de JSON (cuerpo mal formado o demasiado grande).
+app.use((err, _req, res, _next) => {
+  console.error(err);
+
+  res.status(err.status || 500).json({
+    error:
+      err.type === "entity.too.large"
+        ? "El contenido enviado es demasiado grande."
+        : err.status === 400
+          ? "La solicitud no tiene un formato válido."
+          : "Error del servidor",
+  });
+});
 
 const port = process.env.PORT || 3001;
 
