@@ -170,6 +170,17 @@ async function ejecutarProcedimiento(procedimiento, parametros, leer = false) {
       "date",
       "refcursor",
     ],
+
+    sp_generar_avisos: ["integer"],
+
+    sp_crud_avisos: [
+      "char(1)",
+      "integer",
+      "text",
+      "integer",
+      "date",
+      "refcursor",
+    ],
   };
 
   try {
@@ -732,6 +743,85 @@ app.post(
 );
 
 // ---------------------------------------------------------
+// AVISOS DE VENCIMIENTO
+// ---------------------------------------------------------
+
+const RESULTADOS_AVISO = ["confirmado", "sin_respuesta", "rechazado"];
+
+// Crea los avisos de los registros que vencen en 30 días o menos (o ya
+// vencieron). No duplica: es seguro ejecutarlo muchas veces.
+async function generarAvisos() {
+  const resultado = await ejecutarProcedimiento("sp_generar_avisos", [null]);
+  return resultado.p_creados;
+}
+
+app.get(
+  "/api/avisos",
+  permitir(...GESTION),
+  h(async (_req, res) => {
+    const rows = await ejecutarProcedimiento(
+      "sp_crud_avisos",
+      ["R", null, null, null, null, CURSOR],
+      true,
+    );
+
+    res.json(rows);
+  }),
+);
+
+app.post(
+  "/api/avisos/generar",
+  permitir(...GESTION),
+  h(async (_req, res) => {
+    res.json({ creados: await generarAvisos() });
+  }),
+);
+
+// Registra el resultado de la gestión. El responsable sale de la sesión.
+app.patch(
+  "/api/avisos/:id/resultado",
+  permitir(...GESTION),
+  h(async (req, res) => {
+    const id = idDeRuta(req);
+    if (!id) return idNoValido(res);
+
+    const { resultado, fecha_revision } = req.body;
+
+    if (!RESULTADOS_AVISO.includes(resultado)) {
+      return res.status(400).json({
+        error: "El resultado debe ser confirmado, sin respuesta o rechazado.",
+      });
+    }
+
+    if (
+      resultado === "sin_respuesta" &&
+      (!fechaValida(fecha_revision) || fecha_revision <= hoyChile())
+    ) {
+      return res.status(400).json({
+        error: "Indica una fecha de revisión futura.",
+      });
+    }
+
+    await ejecutarProcedimiento("sp_crud_avisos", [
+      "U",
+      id,
+      resultado,
+      req.usuario.id,
+      resultado === "sin_respuesta" ? fecha_revision : null,
+      null,
+    ]);
+
+    const [aviso] = await ejecutarProcedimiento(
+      "sp_crud_avisos",
+      ["R", id, null, null, null, CURSOR],
+      true,
+    );
+
+    res.json(aviso);
+  }),
+);
+
+// ---------------------------------------------------------
 // CITAS
 // ---------------------------------------------------------
 
@@ -1073,6 +1163,16 @@ app.use((err, _req, res, _next) => {
 
 const port = process.env.PORT || 3001;
 
+// Generación automática de avisos: al iniciar y luego cada 24 horas.
+function generarAvisosProgramado() {
+  generarAvisos()
+    .then((creados) => console.log(`Avisos generados: ${creados}`))
+    .catch((e) => console.error("No se pudieron generar los avisos:", e.message));
+}
+
 app.listen(port, () => {
   console.log(`API en http://localhost:${port}`);
+
+  generarAvisosProgramado();
+  setInterval(generarAvisosProgramado, 24 * 60 * 60 * 1000);
 });

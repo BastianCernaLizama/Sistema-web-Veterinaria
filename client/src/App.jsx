@@ -4,6 +4,7 @@ import { etiquetaRol } from "./util.js";
 import Agenda from "./Agenda.jsx";
 import Administracion from "./Administracion.jsx";
 import Pacientes from "./Pacientes.jsx";
+import Vencimientos from "./Vencimientos.jsx";
 
 // ---------------------------------------------------------------------
 // Pestañas y roles que pueden verlas
@@ -26,6 +27,12 @@ const PESTANAS = [
         puedeEscribirFicha={u.tipo === "veterinario"}
       />
     ),
+  },
+  {
+    id: "vencimientos",
+    titulo: "Vencimientos",
+    roles: ["admin", "recepcion"],
+    vista: () => <Vencimientos />,
   },
   {
     id: "administracion",

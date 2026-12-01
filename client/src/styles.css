@@ -63,3 +63,6 @@ textarea:focus-visible { outline: 3px solid var(--ambar); outline-offset: 1px; }
   border-radius: 6px; padding: 10px 14px; margin: 8px 0; }
 .nota p { margin: 0 0 4px; white-space: pre-wrap; }
 .titulo-ficha { font-size: 1.5rem; color: var(--pino); margin: 8px 0 0; }
+form.gestion { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0; border: 0; background: none; }
+form.gestion .primario { padding: 8px 12px; }
+.campo-error { color: #8a2a19; font-size: .8rem; font-weight: 600; }

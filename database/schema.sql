@@ -716,15 +716,15 @@ CREATE INDEX registros_preventivos_profesional_idx
     ON registros_preventivos (profesional_id);
 
 -- La fecha de aplicación no puede ser futura. Se valida con un trigger
--- porque un CHECK debe ser inmutable y current_date no lo es.
--- current_date usa la zona horaria de la base (UTC en Supabase), que
--- nunca va atrasada respecto de Chile: no rechaza fechas válidas.
+-- porque un CHECK debe ser inmutable y la fecha de hoy no lo es.
+-- "Hoy" es la fecha de Chile, sin depender de la zona horaria de la
+-- base (UTC en Supabase).
 CREATE FUNCTION registros_preventivos_validar_fecha()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    IF NEW.fecha > current_date THEN
+    IF NEW.fecha > (now() AT TIME ZONE 'America/Santiago')::date THEN
         RAISE EXCEPTION 'La fecha de aplicación no puede ser futura.'
             USING ERRCODE = 'check_violation';
     END IF;
@@ -794,6 +794,199 @@ BEGIN
                 WHERE (p_id IS NULL OR r.id = p_id)
                   AND (p_mascota_id IS NULL OR r.mascota_id = p_mascota_id)
                 ORDER BY r.fecha DESC, r.id DESC;
+
+        ELSE
+            RAISE EXCEPTION 'Operación no válida: %', p_operacion;
+
+    END CASE;
+END;
+$$;
+
+-- =========================================================
+-- AVISOS DE VENCIMIENTO
+-- =========================================================
+-- Un aviso por registro preventivo (registro_id UNIQUE): generar avisos
+-- varias veces, o en paralelo, nunca los duplica.
+--   pendiente   por gestionar (también tras "sin_respuesta", hasta la
+--               fecha de revisión)
+--   gestionado  el dueño confirmó
+--   cerrado     el dueño rechazó
+CREATE TABLE avisos (
+    id              INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    registro_id     INTEGER     NOT NULL UNIQUE
+                                REFERENCES registros_preventivos (id)
+                                ON DELETE RESTRICT,
+    estado          TEXT        NOT NULL DEFAULT 'pendiente'
+                                CHECK (estado IN ('pendiente',
+                                                  'gestionado',
+                                                  'cerrado')),
+    resultado       TEXT
+                                CHECK (resultado IN ('confirmado',
+                                                     'sin_respuesta',
+                                                     'rechazado')),
+    responsable_id  INTEGER
+                                REFERENCES usuarios (id)
+                                ON DELETE RESTRICT,
+    gestionado_en   TIMESTAMPTZ,
+    fecha_revision  DATE,
+    creado_en       TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    -- Toda gestión registra responsable y fecha.
+    CONSTRAINT avisos_gestion_con_responsable
+        CHECK (resultado IS NULL
+               OR (responsable_id IS NOT NULL AND gestionado_en IS NOT NULL)),
+    -- "sin_respuesta" exige una fecha de revisión.
+    CONSTRAINT avisos_sin_respuesta_con_revision
+        CHECK (resultado IS DISTINCT FROM 'sin_respuesta'
+               OR fecha_revision IS NOT NULL)
+);
+
+-- Filtrar avisos por estado.
+CREATE INDEX avisos_estado_idx
+    ON avisos (estado);
+
+-- Cubre la FK responsable_id.
+CREATE INDEX avisos_responsable_idx
+    ON avisos (responsable_id);
+
+-- =========================================================
+-- PROCEDIMIENTO: GENERAR AVISOS
+-- =========================================================
+-- Crea un aviso por cada registro preventivo que vence en los próximos
+-- 30 días (o ya venció), si el dueño autorizó avisos y tiene teléfono o
+-- correo. ON CONFLICT evita duplicados en reintentos o ejecuciones
+-- simultáneas. Devuelve en p_creados cuántos avisos nuevos creó.
+
+CREATE PROCEDURE sp_generar_avisos(
+    INOUT p_creados INTEGER
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO avisos (registro_id)
+    SELECT r.id
+    FROM registros_preventivos r
+    JOIN mascotas m
+        ON m.id = r.mascota_id
+    JOIN duenos d
+        ON d.id = m.dueno_id
+    WHERE r.proxima_fecha <= (now() AT TIME ZONE 'America/Santiago')::date + 30
+      AND d.acepta_avisos
+      AND (NULLIF(btrim(d.telefono), '') IS NOT NULL
+           OR NULLIF(btrim(d.correo), '') IS NOT NULL)
+    ON CONFLICT (registro_id) DO NOTHING;
+
+    GET DIAGNOSTICS p_creados = ROW_COUNT;
+END;
+$$;
+
+-- =========================================================
+-- PROCEDIMIENTO CRUD: AVISOS
+-- =========================================================
+-- Operaciones:
+--   R  listar (o leer por id) con mascota, dueño, contacto, tipo,
+--      próxima fecha, estado, resultado, responsable y fecha
+--   U  registrar el resultado de la gestión de un aviso pendiente:
+--        confirmado     -> gestionado
+--        sin_respuesta  -> sigue pendiente; exige fecha de revisión futura
+--        rechazado      -> cerrado
+-- Los avisos se crean solo con sp_generar_avisos.
+
+CREATE PROCEDURE sp_crud_avisos(
+    IN p_operacion CHAR(1),
+    INOUT p_id INTEGER,
+    IN p_resultado_gestion TEXT,
+    IN p_responsable_id INTEGER,
+    IN p_fecha_revision DATE,
+    INOUT p_resultado REFCURSOR
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_estado TEXT;
+BEGIN
+    CASE UPPER(p_operacion)
+
+        WHEN 'R' THEN
+            OPEN p_resultado FOR
+                SELECT a.id,
+                       a.registro_id,
+                       a.estado,
+                       a.resultado,
+                       a.fecha_revision,
+                       a.gestionado_en,
+                       a.creado_en,
+                       a.responsable_id,
+                       u.rut AS responsable_rut,
+                       r.tipo,
+                       r.proxima_fecha,
+                       m.id AS mascota_id,
+                       m.nombre AS mascota,
+                       d.id AS dueno_id,
+                       d.nombre AS dueno,
+                       d.telefono,
+                       d.correo
+                FROM avisos a
+                JOIN registros_preventivos r
+                    ON r.id = a.registro_id
+                JOIN mascotas m
+                    ON m.id = r.mascota_id
+                JOIN duenos d
+                    ON d.id = m.dueno_id
+                LEFT JOIN usuarios u
+                    ON u.id = a.responsable_id
+                WHERE p_id IS NULL OR a.id = p_id
+                ORDER BY (a.estado = 'pendiente') DESC,
+                         r.proxima_fecha,
+                         a.id;
+
+        WHEN 'U' THEN
+            SELECT estado
+            INTO v_estado
+            FROM avisos
+            WHERE id = p_id
+            FOR UPDATE;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Aviso no encontrado.'
+                    USING ERRCODE = 'no_data_found';
+            END IF;
+
+            IF v_estado <> 'pendiente' THEN
+                RAISE EXCEPTION 'Este aviso ya fue gestionado.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF p_resultado_gestion IS NULL
+               OR p_resultado_gestion NOT IN ('confirmado',
+                                              'sin_respuesta',
+                                              'rechazado') THEN
+                RAISE EXCEPTION 'El resultado del aviso no es válido.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF p_resultado_gestion = 'sin_respuesta'
+               AND (p_fecha_revision IS NULL
+                    OR p_fecha_revision
+                       <= (now() AT TIME ZONE 'America/Santiago')::date) THEN
+                RAISE EXCEPTION 'La fecha de revisión debe ser futura.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            UPDATE avisos
+            SET resultado = p_resultado_gestion,
+                estado = CASE p_resultado_gestion
+                             WHEN 'confirmado' THEN 'gestionado'
+                             WHEN 'sin_respuesta' THEN 'pendiente'
+                             WHEN 'rechazado' THEN 'cerrado'
+                         END,
+                fecha_revision = CASE
+                                     WHEN p_resultado_gestion = 'sin_respuesta'
+                                     THEN p_fecha_revision
+                                 END,
+                responsable_id = p_responsable_id,
+                gestionado_en = now()
+            WHERE id = p_id;
 
         ELSE
             RAISE EXCEPTION 'Operación no válida: %', p_operacion;
