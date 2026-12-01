@@ -2,7 +2,7 @@
 // Render). Si no está definida, se usan rutas relativas y el proxy de Vite.
 const API_URL = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
 
-// La sesión ({ token, id, tipo, rut }) vive en sessionStorage: se borra al
+// La sesión ({ token, id, tipo, rut, nombre }) vive en sessionStorage: se borra al
 // cerrar la pestaña.
 const CLAVE_SESION = "sesion";
 

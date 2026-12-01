@@ -67,3 +67,4 @@ form.gestion { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6
 form.gestion .primario { padding: 8px 12px; }
 .campo-error { color: #8a2a19; font-size: .8rem; font-weight: 600; }
 .respaldo { margin-top: 32px; }
+.titulo-seccion { margin-top: 32px; }

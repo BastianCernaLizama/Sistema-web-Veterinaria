@@ -1,18 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
-import { etiquetaPreventivo, fechaCorta, fechaHora, hoyLocal } from "./util.js";
-
-const etiquetaEstadoAviso = {
-  pendiente: "Pendiente",
-  gestionado: "Gestionado",
-  cerrado: "Cerrado",
-};
-
-const etiquetaResultado = {
-  confirmado: "Confirmado",
-  sin_respuesta: "Sin respuesta",
-  rechazado: "Rechazado",
-};
+import {
+  etiquetaEstadoAviso,
+  etiquetaPreventivo,
+  etiquetaResultado,
+  fechaCorta,
+  fechaHora,
+  hoyLocal,
+} from "./util.js";
 
 // ---------------------------------------------------------------------
 // Registro del resultado de un aviso pendiente

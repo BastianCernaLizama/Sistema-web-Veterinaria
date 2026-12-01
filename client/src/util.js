@@ -150,3 +150,15 @@ export const etiquetaPreventivo = {
   vacuna: "Vacuna",
   desparasitacion: "Desparasitación",
 };
+
+export const etiquetaEstadoAviso = {
+  pendiente: "Pendiente",
+  gestionado: "Gestionado",
+  cerrado: "Cerrado",
+};
+
+export const etiquetaResultado = {
+  confirmado: "Confirmado",
+  sin_respuesta: "Sin respuesta",
+  rechazado: "Rechazado",
+};

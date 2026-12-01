@@ -3,30 +3,27 @@ import { api, borrarSesion, guardarSesion, leerSesion } from "./api.js";
 import { etiquetaRol } from "./util.js";
 import Agenda from "./Agenda.jsx";
 import Administracion from "./Administracion.jsx";
+import { MisCitas, MisMascotas } from "./Dueno.jsx";
 import Pacientes from "./Pacientes.jsx";
 import Vencimientos from "./Vencimientos.jsx";
 
 // ---------------------------------------------------------------------
-// Pestañas y roles que pueden verlas
+// Pestañas de cada perfil. Esconder pestañas no protege nada: la API
+// filtra por la cuenta de la sesión y responde 403/404 a lo ajeno.
 // ---------------------------------------------------------------------
 const PESTANAS = [
+  // Admin
   {
     id: "agenda",
     titulo: "Agenda",
-    roles: ["admin", "veterinario"],
-    vista: (u) => <Agenda puedeEditar={u.tipo === "admin"} />,
+    roles: ["admin"],
+    vista: () => <Agenda puedeEditar />,
   },
   {
     id: "pacientes",
     titulo: "Pacientes",
-    roles: ["admin", "veterinario"],
-    vista: (u) => (
-      <Pacientes
-        puedeEditar={u.tipo === "admin"}
-        puedeVerFicha
-        puedeEscribirFicha={u.tipo === "veterinario"}
-      />
-    ),
+    roles: ["admin"],
+    vista: () => <Pacientes puedeEditar puedeVerFicha />,
   },
   {
     id: "vencimientos",
@@ -38,7 +35,33 @@ const PESTANAS = [
     id: "administracion",
     titulo: "Administración",
     roles: ["admin"],
-    vista: (_u, salir) => <Administracion onSalir={salir} />,
+    vista: (salir) => <Administracion onSalir={salir} />,
+  },
+  // Veterinario
+  {
+    id: "mi-agenda",
+    titulo: "Mi agenda",
+    roles: ["veterinario"],
+    vista: () => <Agenda puedeEditar={false} />,
+  },
+  {
+    id: "mis-pacientes",
+    titulo: "Mis pacientes",
+    roles: ["veterinario"],
+    vista: () => <Pacientes puedeVerFicha puedeEscribirFicha />,
+  },
+  // Dueño
+  {
+    id: "mis-mascotas",
+    titulo: "Mis mascotas",
+    roles: ["dueno"],
+    vista: () => <MisMascotas />,
+  },
+  {
+    id: "mis-citas",
+    titulo: "Mis citas",
+    roles: ["dueno"],
+    vista: () => <MisCitas />,
   },
 ];
 
@@ -122,7 +145,8 @@ function Login({ onLogin, aviso }) {
 export default function App() {
   const [usuario, setUsuario] = useState(leerSesion);
   const [aviso, setAviso] = useState("");
-  const [pestana, setPestana] = useState("agenda");
+  // null = la primera pestaña del perfil.
+  const [pestana, setPestana] = useState(null);
 
   // api() avisa cuando el servidor responde 401 (sesión vencida).
   useEffect(() => {
@@ -137,7 +161,7 @@ export default function App() {
   const entrar = (sesion) => {
     guardarSesion(sesion);
     setAviso("");
-    setPestana("agenda");
+    setPestana(null);
     setUsuario(sesion);
   };
 
@@ -162,7 +186,8 @@ export default function App() {
       <header>
         <h1>Clínica veterinaria</h1>
         <p>
-          {usuario.rut} · {etiquetaRol[usuario.tipo] ?? usuario.tipo} ·{" "}
+          {usuario.nombre || usuario.rut} ·{" "}
+          {etiquetaRol[usuario.tipo] ?? usuario.tipo} ·{" "}
           <button className="link" onClick={() => salir()}>
             Cerrar sesión
           </button>
@@ -187,7 +212,7 @@ export default function App() {
             ))}
           </nav>
           {/* key: al cambiar de pestaña se vuelve a montar y recarga datos */}
-          <div key={actual.id}>{actual.vista(usuario, salir)}</div>
+          <div key={actual.id}>{actual.vista(salir)}</div>
         </>
       )}
     </div>
